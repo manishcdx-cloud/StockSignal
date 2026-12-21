@@ -34,12 +34,4 @@ def show_setup(symbol, score, direction, entry, stop, target, rank):
     Risk-Reward: **1:{rr:.1f}**
     """)
 
-def show_scanner(kite):
-    st.subheader("Intraday Setup Scan")
-
-    ist = pytz.timezone("Asia/Kolkata")
-    now = datetime.now(ist)
-    st.caption(f"Current time: {now.strftime('%H:%M')} IST")
-
-    if is_market_open():
-        st.
+def show
