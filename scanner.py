@@ -1,10 +1,10 @@
-from paper_trading import execute_top_trades, show_paper_trading
 import streamlit as st
 import yfinance as yf
 from datetime import datetime
 import pytz
 from nifty500 import NIFTY500
 from signals import get_quality_score
+from paper_trading import execute_top_trades, show_paper_trading
 
 def is_market_open():
     ist = pytz.timezone("Asia/Kolkata")
@@ -24,17 +24,15 @@ def fetch_data(symbol):
     except Exception:
         return None
 
-def show_setup(symbol, score, direction, entry, stop, target):
+def show_setup(symbol, score, direction, entry, stop, target, rank):
     color = "green" if direction == "BUY" else "red"
     rr = abs(target - entry) / abs(entry - stop) if abs(entry - stop) > 0 else 0
     st.markdown(f"""
-    **{symbol}** — :{color}[{direction}]  
+    **#{rank} {symbol}** — :{color}[{direction}]  
     Score: **{score}/10**  
     Entry: ₹{entry:.2f} | Stop: ₹{stop:.2f} | Target: ₹{target:.2f}  
-    Risk-Reward: **1:{rr:.1f}**  
-    Recommendation: **Take** (only if it still holds structure)
+    Risk-Reward: **1:{rr:.1f}**
     """)
-    st.divider()
 
 def show_scanner(kite):
     st.subheader("Intraday Setup Scan")
@@ -46,7 +44,7 @@ def show_scanner(kite):
     if is_market_open():
         st.success("Market is Open")
     else:
-        st.warning("Market is Closed — showing last available data")
+        st.warning("Market is Closed")
 
     if st.button("Run Strict Scan"):
         setups = []
@@ -68,17 +66,21 @@ def show_scanner(kite):
 
         # Sort by score and take top 10
         setups.sort(key=lambda x: x[1], reverse=True)
-        setups = setups[:10]
+        top_setups = setups[:10]
 
         st.markdown("### Overall Bias")
-        st.info("Bias is determined per setup. No forced market bias when quality is low.")
+        st.info("Only high-quality setups (score ≥ 7) are shown.")
 
-        if not setups:
+        if not top_setups:
             st.warning("**None – stay flat**")
-            st.caption("No setup scored ≥ 7/10. Prefer no trade.")
         else:
-            st.success(f"Found {len(setups)} high-quality setup(s) (showing top 10)")
-            for s in setups:
-                show_setup(*s)
+            st.success(f"Found {len(top_setups)} setup(s)")
+            for idx, s in enumerate(top_setups, 1):
+                show_setup(*s, rank=idx)
 
-        st.caption("Strict mode: Only score ≥ 7 shown. Top 10 max. No options.")
+            if st.button("Execute Top 3 as Paper Trades"):
+                count = execute_top_trades(top_setups, max_trades=3)
+                st.success(f"Executed {count} paper trade(s) with SL.")
+
+    st.divider()
+    show_paper_trading()
