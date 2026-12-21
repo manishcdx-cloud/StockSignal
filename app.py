@@ -2,12 +2,12 @@ import streamlit as st
 import pandas as pd
 import yfinance as yf
 
-# Load full Nifty 500 list from your file
+# Load full Nifty 500 list
 try:
-    from nifty500 import nifty500_tickers   # preferred name
+    from nifty500 import nifty500_tickers
 except ImportError:
     try:
-        from nifty500 import NIFTY_500      # alternate common name
+        from nifty500 import NIFTY_500
         nifty500_tickers = NIFTY_500
     except ImportError:
         try:
@@ -41,7 +41,7 @@ with col1:
 with col2:
     auto_paper = st.checkbox("Auto Paper Trade Top 6", value=True)
 
-st.caption(f"Scanning **{len(nifty500_tickers)}** stocks from nifty500.py")
+st.caption(f"Scanning {len(nifty500_tickers)} stocks from nifty500.py")
 
 if st.button("Run Guru Scan", type="primary"):
     if not nifty500_tickers:
@@ -52,9 +52,7 @@ if st.button("Run Guru Scan", type="primary"):
 
             for ticker in nifty500_tickers:
                 try:
-                    # Ensure .NS suffix
                     yf_ticker = ticker if ticker.endswith(".NS") else ticker + ".NS"
-
                     hist = yf.Ticker(yf_ticker).history(period="1d", interval="1m")
                     if hist.empty:
                         continue
@@ -70,4 +68,61 @@ if st.button("Run Guru Scan", type="primary"):
 
                     if abs(chg) >= min_change and vol > 50000:
                         candidates.append({
-                            "Symbol": ticker
+                            "Symbol": ticker.replace(".NS", ""),
+                            "LTP": round(ltp, 2),
+                            "Change %": round(chg, 2),
+                            "Volume": vol,
+                            "Direction": "BUY" if chg > 0 else "SELL",
+                            "Score": abs(chg) * (vol / 1000000)
+                        })
+                except Exception:
+                    continue
+
+            if candidates:
+                df = pd.DataFrame(candidates).sort_values("Score", ascending=False).head(10)
+                st.success(f"Top {len(df)} setups found out of {len(nifty500_tickers)} stocks")
+                st.dataframe(df.drop(columns=["Score"]), use_container_width=True, hide_index=True)
+
+                if auto_paper:
+                    for trade in df.head(6).to_dict("records"):
+                        st.session_state.paper_positions.append({
+                            "Symbol": trade["Symbol"],
+                            "Side": trade["Direction"],
+                            "Entry Price": trade["LTP"],
+                            "Qty": 100,
+                            "Status": "OPEN"
+                        })
+                    st.success("Top 6 automatically added to paper trading")
+            else:
+                st.warning("No stocks met the strict rules.")
+
+# =========================================================
+# Paper Trading with Live P&L
+# =========================================================
+st.divider()
+st.subheader("Paper Trading (Live P&L)")
+
+if st.session_state.paper_positions:
+    rows = []
+    total_pnl = 0.0
+
+    for pos in st.session_state.paper_positions:
+        try:
+            current = float(yf.Ticker(pos["Symbol"] + ".NS").history(period="1d")["Close"].iloc[-1])
+        except Exception:
+            current = pos["Entry Price"]
+
+        entry = pos["Entry Price"]
+        qty = pos["Qty"]
+        if pos["Side"] == "BUY":
+            pnl = (current - entry) * qty
+        else:
+            pnl = (entry - current) * qty
+
+        total_pnl += pnl
+        rows.append({
+            "Symbol": pos["Symbol"],
+            "Side": pos["Side"],
+            "Entry": entry,
+            "Current": round(current, 2),
+            "Qty": qty,
