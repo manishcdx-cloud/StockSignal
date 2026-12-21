@@ -17,7 +17,7 @@ except ImportError:
     st.error("Could not load nifty500.py")
     nifty500_tickers = []
 
-# Session state initialization
+# Session state
 if "paper_positions" not in st.session_state:
     st.session_state.paper_positions = []
 if "equity_curve" not in st.session_state:
@@ -53,20 +53,22 @@ with col3:
     stop_loss_pct = st.number_input("Stop Loss (%)", value=0.8, step=0.1)
 
 auto_paper = st.checkbox("Auto Paper Trade Top 6", value=True)
-st.caption(f"Universe: {len(nifty500_tickers)} stocks")
+st.caption(f"Universe: {len(nifty500_tickers)} stocks | VWAP + ORB filters active")
 
 # Run Scan
 run_scan = st.button("Run Guru Scan", type="primary")
 if run_scan or (st_autorefresh and is_market_open()):
     if nifty500_tickers:
-        with st.spinner("Scanning Nifty 500..."):
+        with st.spinner("Scanning Nifty 500 with VWAP & ORB filters..."):
             df = scan_stocks(nifty500_tickers, min_change)
 
             if not df.empty:
                 st.success(f"Found {len(df)} high-probability setups")
-                st.dataframe(df.drop(columns=["Score"]), use_container_width=True, hide_index=True)
+                # Show relevant columns
+                display_cols = ["Symbol", "LTP", "Change %", "Rel Volume", "VWAP", "ORB", "Direction"]
+                st.dataframe(df[display_cols], use_container_width=True, hide_index=True)
 
-                # Auto paper trading with risk management
+                # Auto paper trading with risk management + 2R target
                 if auto_paper:
                     capital = st.session_state.equity_curve[-1]
                     risk_amount = capital * (risk_per_trade / 100.0)
@@ -82,12 +84,14 @@ if run_scan or (st_autorefresh and is_market_open()):
                             "Side": row["Direction"],
                             "Entry Price": entry,
                             "Qty": qty,
+                            "Stop Loss %": stop_loss_pct,
+                            "Target R": 2.0,
                             "Status": "OPEN"
                         })
 
-                    st.success("Top 6 risk-managed paper trades added")
+                    st.success("Top 6 risk-managed paper trades added (with 2R targets)")
             else:
-                st.info("No stocks matched the filters.")
+                st.info("No stocks matched the VWAP + volume filters.")
 
 # Paper Trading Section
 st.divider()
