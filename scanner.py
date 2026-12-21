@@ -34,4 +34,52 @@ def show_setup(symbol, score, direction, entry, stop, target, rank):
     Risk-Reward: **1:{rr:.1f}**
     """)
 
-def show
+def show_scanner(kite):
+    st.subheader("Intraday Setup Scan")
+
+    ist = pytz.timezone("Asia/Kolkata")
+    now = datetime.now(ist)
+    st.caption(f"Current time: {now.strftime('%H:%M')} IST")
+
+    if is_market_open():
+        st.success("Market is Open")
+    else:
+        st.warning("Market is Closed")
+
+    if st.button("Run Strict Scan"):
+        setups = []
+        progress = st.progress(0)
+        status = st.empty()
+
+        for i, symbol in enumerate(NIFTY500):
+            status.text(f"Scanning {symbol} ({i+1}/{len(NIFTY500)})")
+            df = fetch_data(symbol)
+            if df is not None:
+                result = get_quality_score(df)
+                if result and result[0] >= 7 and result[1] is not None:
+                    score, direction, entry, stop, target = result[:5]
+                    setups.append((symbol, score, direction, entry, stop, target))
+            progress.progress((i + 1) / len(NIFTY500))
+
+        progress.empty()
+        status.empty()
+
+        setups.sort(key=lambda x: x[1], reverse=True)
+        top_setups = setups[:10]
+
+        st.markdown("### Overall Bias")
+        st.info("Only high-quality setups (score ≥ 7) are shown.")
+
+        if not top_setups:
+            st.warning("**None – stay flat**")
+        else:
+            st.success(f"Found {len(top_setups)} setup(s)")
+            for idx, s in enumerate(top_setups, 1):
+                show_setup(*s, rank=idx)
+
+            count = execute_top_trades(top_setups, max_trades=3)
+            if count > 0:
+                st.success(f"Automatically executed {count} paper trade(s) with SL.")
+
+    st.divider()
+    show_paper_trading()
