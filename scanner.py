@@ -1,87 +1,50 @@
-import streamlit as st
 import yfinance as yf
-from datetime import datetime
-import pytz
-from nifty500 import NIFTY500
-from signals import get_quality_score
-from paper_trading import execute_top_trades, show_paper_trading
+import pandas as pd
 
-def is_market_open():
-    ist = pytz.timezone("Asia/Kolkata")
-    now = datetime.now(ist)
-    if now.weekday() >= 5:
-        return False
-    t = now.time()
-    return datetime.strptime("09:15", "%H:%M").time() <= t <= datetime.strptime("15:30", "%H:%M").time()
+def scan_stocks(tickers, min_change=1.8):
+    """
+    Scans the given list of tickers and returns the top 10 setups
+    based on % change and relative volume.
+    """
+    candidates = []
 
-def fetch_data(symbol):
-    try:
-        ticker = yf.Ticker(f"{symbol}.NS")
-        df = ticker.history(period="1d", interval="5m")
-        if df.empty or len(df) < 20:
-            return None
-        return df
-    except Exception:
-        return None
+    for ticker in tickers:
+        try:
+            symbol = str(ticker).replace(".NS", "")
+            yf_ticker = f"{symbol}.NS"
 
-def show_setup(symbol, score, direction, entry, stop, target, rank):
-    color = "green" if direction == "BUY" else "red"
-    rr = abs(target - entry) / abs(entry - stop) if abs(entry - stop) > 0 else 0
-    st.markdown(f"""
-    **#{rank} {symbol}** — :{color}[{direction}]  
-    Score: **{score}/10**  
-    Entry: ₹{entry:.2f} | Stop: ₹{stop:.2f} | Target: ₹{target:.2f}  
-    Risk-Reward: **1:{rr:.1f}**
-    """)
+            hist = yf.Ticker(yf_ticker).history(period="1d", interval="5m")
+            if len(hist) < 10:
+                continue
 
-def show_scanner(kite):
-    st.subheader("Intraday Setup Scan")
+            open_p = float(hist["Open"].iloc[0])
+            ltp = float(hist["Close"].iloc[-1])
+            vol = int(hist["Volume"].sum())
+            avg_vol = hist["Volume"].mean() * len(hist) if len(hist) > 0 else 1
 
-    ist = pytz.timezone("Asia/Kolkata")
-    now = datetime.now(ist)
-    st.caption(f"Current time: {now.strftime('%H:%M')} IST")
+            if open_p <= 0:
+                continue
 
-    if is_market_open():
-        st.success("Market is Open")
-    else:
-        st.warning("Market is Closed")
+            change_pct = ((ltp - open_p) / open_p) * 100
+            rel_volume = vol / avg_vol if avg_vol > 0 else 0
 
-    if st.button("Run Strict Scan"):
-        setups = []
-        progress = st.progress(0)
-        status = st.empty()
+            # Strict filters
+            if abs(change_pct) >= min_change and rel_volume > 1.5 and vol > 100000:
+                candidates.append({
+                    "Symbol": symbol,
+                    "LTP": round(ltp, 2),
+                    "Change %": round(change_pct, 2),
+                    "Rel Volume": round(rel_volume, 2),
+                    "Volume": vol,
+                    "Direction": "BUY" if change_pct > 0 else "SELL",
+                    "Score": abs(change_pct) * rel_volume
+                })
+        except Exception:
+            continue
 
-        for i, symbol in enumerate(NIFTY500):
-            status.text(f"Scanning {symbol} ({i+1}/{len(NIFTY500)})")
-            df = fetch_data(symbol)
-            if df is not None:
-                result = get_quality_score(df)
-                if result[0] >= 7 and result[1] is not None:
-                    score, direction, entry, stop, target = result
-                    setups.append((symbol, score, direction, entry, stop, target))
-            progress.progress((i + 1) / len(NIFTY500))
+    if not candidates:
+        return pd.DataFrame()
 
-        progress.empty()
-        status.empty()
-
-        # Sort by score and take top 10
-        setups.sort(key=lambda x: x[1], reverse=True)
-        top_setups = setups[:10]
-
-        st.markdown("### Overall Bias")
-        st.info("Only high-quality setups (score ≥ 7) are shown.")
-
-        if not top_setups:
-            st.warning("**None – stay flat**")
-        else:
-            st.success(f"Found {len(top_setups)} setup(s)")
-            for idx, s in enumerate(top_setups, 1):
-                show_setup(*s, rank=idx)
-
-            # Automatic paper trading of top 3
-            count = execute_top_trades(top_setups, max_trades=3)
-            if count > 0:
-                st.success(f"Automatically executed {count} paper trade(s) with SL.")
-
-    st.divider()
-    show_paper_trading()
+    df = pd.DataFrame(candidates)
+    df = df.sort_values("Score", ascending=False).head(10)
+    return df.reset_index(drop=True)
