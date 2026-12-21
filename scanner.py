@@ -31,4 +31,9 @@ def show_scanner(kite):
 
     if st.button("Test 5 Stocks"):
         try:
-            symbols = ["NSE:RELIANCE", "NSE:TCS", "NSE:INFY",
+            symbols = ["NSE:RELIANCE", "NSE:TCS", "NSE:INFY", "NSE:HDFCBANK", "NSE:ICICIBANK"]
+            data = kite.ltp(symbols)
+            st.success("Success! Batch of 5 worked.")
+            st.json(data)
+        except Exception as e:
+            st.error(f"Error: {e}")
