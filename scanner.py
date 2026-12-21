@@ -1,4 +1,5 @@
 import streamlit as st
+from nifty500 import NIFTY500
 import pandas as pd
 
 def load_nifty500(kite):
