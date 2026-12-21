@@ -3,7 +3,7 @@ import pandas as pd
 from datetime import datetime
 import pytz
 
-from scanner import scan_stocks
+from scanner import show_scanner
 from paper_trading import show_paper_trading
 
 try:
