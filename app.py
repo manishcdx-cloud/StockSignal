@@ -17,7 +17,6 @@ except ImportError:
     st.error("Could not load nifty500.py")
     nifty500_tickers = []
 
-# Session state
 if "paper_positions" not in st.session_state:
     st.session_state.paper_positions = []
 if "closed_trades" not in st.session_state:
@@ -47,7 +46,6 @@ def is_market_open():
 if st_autorefresh and is_market_open():
     st_autorefresh(interval=45000, key="auto_refresh")
 
-# Controls
 st.subheader("Trading Guru Scanner")
 
 strategy = st.selectbox(
@@ -74,7 +72,6 @@ with col3:
 auto_paper = st.checkbox("Auto Paper Trade Top 6", value=True)
 st.caption(f"Universe: {len(nifty500_tickers)} stocks | Strategy: {strategy}")
 
-# Run Scan
 run_scan = st.button("Run Guru Scan", type="primary")
 if (run_scan or (st_autorefresh and is_market_open())) and not st.session_state.trading_disabled:
     if nifty500_tickers:
@@ -111,6 +108,5 @@ if (run_scan or (st_autorefresh and is_market_open())) and not st.session_state.
 elif st.session_state.trading_disabled:
     st.warning("Trading disabled for today due to daily loss limit.")
 
-# Paper Trading
 st.divider()
 show_paper_trading()
