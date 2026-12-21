@@ -2,20 +2,12 @@ import streamlit as st
 import pandas as pd
 import yfinance as yf
 
-# Load Nifty 500 list
+# Load the list exactly as named in your file
 try:
-    from nifty500 import nifty500_tickers
+    from nifty500 import NIFTY500 as nifty500_tickers
 except ImportError:
-    try:
-        from nifty500 import NIFTY_500
-        nifty500_tickers = NIFTY_500
-    except ImportError:
-        try:
-            from nifty500 import tickers
-            nifty500_tickers = tickers
-        except ImportError:
-            st.error("Could not import ticker list from nifty500.py")
-            nifty500_tickers = []
+    st.error("Could not import NIFTY500 from nifty500.py")
+    nifty500_tickers = []
 
 try:
     from paper_trading import show_paper_trading
