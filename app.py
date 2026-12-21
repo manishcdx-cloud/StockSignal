@@ -2,7 +2,7 @@ import streamlit as st
 import pandas as pd
 import yfinance as yf
 
-# Optional paper trading module
+# Safe import of paper trading
 try:
     from paper_trading import show_paper_trading
 except ImportError:
@@ -19,14 +19,6 @@ st.set_page_config(page_title="StockSignal", page_icon="📈", layout="wide")
 st.title("StockSignal")
 st.caption("High Probability Intra-day Stock Scanner | Nifty 500")
 
-# Data Source
-data_source = st.radio(
-    "Data Source",
-    options=["yfinance"],
-    index=0,
-    horizontal=True
-)
-
 # =========================================================
 # Trading Guru Scanner
 # =========================================================
@@ -40,7 +32,6 @@ with col2:
 
 scan_button = st.button("Run Guru Scan", type="primary")
 
-# Sample universe (expand this)
 nifty500_tickers = [
     "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "INFY.NS", "ICICIBANK.NS",
     "HINDUNILVR.NS", "ITC.NS", "SBIN.NS", "BHARTIARTL.NS", "KOTAKBANK.NS",
@@ -86,12 +77,9 @@ if scan_button:
             st.success(f"Top {len(df)} setups found")
             st.dataframe(df.drop(columns=["Score"]), use_container_width=True, hide_index=True)
 
-            # Automatic Paper Trading of Top 6
             if auto_paper:
                 top6 = df.head(6)
-                st.session_state.paper_trades = top6.to_dict("records")
-
-                for trade in st.session_state.paper_trades:
+                for trade in top6.to_dict("records"):
                     position = {
                         "Symbol": trade["Symbol"],
                         "Side": trade["Direction"],
@@ -100,18 +88,19 @@ if scan_button:
                         "Status": "OPEN"
                     }
                     st.session_state.paper_positions.append(position)
-
                 st.success("Top 6 automatically added to paper trading")
         else:
             st.warning("No stocks met the strict rules.")
 
 # =========================================================
-# Paper Trading Positions
+# Paper Trading (safe)
 # =========================================================
 st.divider()
-st.subheader("Paper Trading Positions")
+st.subheader("Paper Trading")
 
+# Show positions created by the scanner
 if st.session_state.paper_positions:
+    st.write("**Open Paper Positions**")
     st.dataframe(
         pd.DataFrame(st.session_state.paper_positions),
         use_container_width=True,
@@ -120,6 +109,11 @@ if st.session_state.paper_positions:
 else:
     st.info("No paper positions yet. Run a scan with Auto Paper Trade enabled.")
 
-# Optional: call your original paper trading module
+# Call your original paper_trading.py safely
 if show_paper_trading:
-    show_paper_trading()
+    try:
+        show_paper_trading()
+    except Exception as e:
+        st.error("Error in paper_trading.py")
+        st.exception(e)
+        st.info("The built-in paper positions above are still available.")
