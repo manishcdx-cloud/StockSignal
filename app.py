@@ -20,10 +20,16 @@ except ImportError:
 # Session state
 if "paper_positions" not in st.session_state:
     st.session_state.paper_positions = []
+if "closed_trades" not in st.session_state:
+    st.session_state.closed_trades = []
 if "equity_curve" not in st.session_state:
     st.session_state.equity_curve = [100000.0]
 if "starting_capital" not in st.session_state:
     st.session_state.starting_capital = 100000.0
+if "daily_pnl" not in st.session_state:
+    st.session_state.daily_pnl = 0.0
+if "trading_disabled" not in st.session_state:
+    st.session_state.trading_disabled = False
 
 st.set_page_config(page_title="StockSignal", page_icon="📈", layout="wide")
 st.title("StockSignal")
@@ -38,7 +44,6 @@ def is_market_open():
     market_close = now.replace(hour=15, minute=30, second=0, microsecond=0)
     return market_open <= now <= market_close
 
-# Auto-refresh during market hours
 if st_autorefresh and is_market_open():
     st_autorefresh(interval=45000, key="auto_refresh")
 
@@ -53,22 +58,19 @@ with col3:
     stop_loss_pct = st.number_input("Stop Loss (%)", value=0.8, step=0.1)
 
 auto_paper = st.checkbox("Auto Paper Trade Top 6", value=True)
-st.caption(f"Universe: {len(nifty500_tickers)} stocks | VWAP + ORB filters active")
+st.caption(f"Universe: {len(nifty500_tickers)} stocks | Daily Loss Limit: 2%")
 
-# Run Scan
+# Run Scan (respect daily loss limit)
 run_scan = st.button("Run Guru Scan", type="primary")
-if run_scan or (st_autorefresh and is_market_open()):
+if (run_scan or (st_autorefresh and is_market_open())) and not st.session_state.trading_disabled:
     if nifty500_tickers:
-        with st.spinner("Scanning Nifty 500 with VWAP & ORB filters..."):
+        with st.spinner("Scanning..."):
             df = scan_stocks(nifty500_tickers, min_change)
-
             if not df.empty:
                 st.success(f"Found {len(df)} high-probability setups")
-                # Show relevant columns
                 display_cols = ["Symbol", "LTP", "Change %", "Rel Volume", "VWAP", "ORB", "Direction"]
                 st.dataframe(df[display_cols], use_container_width=True, hide_index=True)
 
-                # Auto paper trading with risk management + 2R target
                 if auto_paper:
                     capital = st.session_state.equity_curve[-1]
                     risk_amount = capital * (risk_per_trade / 100.0)
@@ -88,11 +90,12 @@ if run_scan or (st_autorefresh and is_market_open()):
                             "Target R": 2.0,
                             "Status": "OPEN"
                         })
-
-                    st.success("Top 6 risk-managed paper trades added (with 2R targets)")
+                    st.success("Top 6 risk-managed paper trades added")
             else:
-                st.info("No stocks matched the VWAP + volume filters.")
+                st.info("No stocks matched the filters.")
+elif st.session_state.trading_disabled:
+    st.warning("Trading disabled for today due to daily loss limit.")
 
-# Paper Trading Section
+# Paper Trading
 st.divider()
 show_paper_trading()
