@@ -4,7 +4,6 @@ import yfinance as yf
 from datetime import datetime
 
 def execute_top_trades(setups, max_trades=3, risk_pct=0.005):
-    """Execute top setups as paper trades with SL."""
     if "paper_positions" not in st.session_state:
         st.session_state.paper_positions = []
     if "paper_capital" not in st.session_state:
@@ -18,9 +17,8 @@ def execute_top_trades(setups, max_trades=3, risk_pct=0.005):
             continue
         symbol = setup[0]
         direction = setup[2]
-        entry = setup[3]
-        stop = setup[4]
-        target = setup[5] if len(setup) > 5 else entry + (entry - stop) * 1.8
+        entry = float(setup[3])
+        stop = float(setup[4])
 
         risk_per_share = abs(entry - stop)
         if risk_per_share <= 0:
@@ -30,7 +28,7 @@ def execute_top_trades(setups, max_trades=3, risk_pct=0.005):
         position = {
             "Symbol": symbol,
             "Side": direction,
-            "Entry Price": round(float(entry), 2),
+            "Entry Price": round(entry, 2),
             "Qty": qty,
             "Stop Loss %": round(abs((stop - entry) / entry * 100), 2),
             "Target R": 1.8,
@@ -51,7 +49,7 @@ def show_paper_trading():
     if "daily_pnl" not in st.session_state:
         st.session_state.daily_pnl = 0.0
 
-    positions = st.session_state.paper_positions
+    positions = st.session_state.paper_positions[:]
     closed = st.session_state.closed_trades
 
     still_open = []
@@ -102,9 +100,24 @@ def show_paper_trading():
 
     st.session_state.paper_positions = still_open
 
-    starting = st.session_state.get("starting_capital", 100000)
-    daily_loss_pct = (st.session_state.daily_pnl / starting) * 100 if starting else 0
-    if daily_loss_pct <= -2.0:
-        st.error(f"Daily Loss Limit Hit ({daily_loss_pct:.2f}%). No new trades allowed today.")
-        st.session_state.trading_disabled = True
-    else
+    if still_open:
+        st.write("**Open Positions**")
+        open_rows = []
+        unrealized = 0.0
+        for pos in still_open:
+            try:
+                current = float(yf.Ticker(f"{pos['Symbol']}.NS").history(period="1d")["Close"].iloc[-1])
+            except Exception:
+                current = pos["Entry Price"]
+            entry = pos["Entry Price"]
+            qty = pos["Qty"]
+            side = pos["Side"]
+            pnl = (current - entry) * qty if side == "BUY" else (entry - current) * qty
+            unrealized += pnl
+            open_rows.append({
+                "Symbol": pos["Symbol"],
+                "Side": side,
+                "Entry": round(entry, 2),
+                "Current": round(current, 2),
+                "Qty": qty,
+                "P&L": round(pnl, 2
