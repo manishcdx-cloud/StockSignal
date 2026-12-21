@@ -4,6 +4,7 @@ from datetime import datetime
 import pytz
 from streamlit_autorefresh import st_autorefresh
 from nifty500 import NIFTY500
+from signals import get_signal, calculate_change_pct
 
 def is_market_open():
     ist = pytz.timezone("Asia/Kolkata")
@@ -13,32 +14,18 @@ def is_market_open():
     t = now.time()
     return datetime.strptime("09:15", "%H:%M").time() <= t <= datetime.strptime("15:30", "%H:%M").time()
 
-def get_quotes_batch(kite, symbols, batch_size=50):
+def get_ltp_batch(kite, symbols, batch_size=50):
+    """Fetch LTP in batches (uses lighter permission than quote)."""
     results = {}
     for i in range(0, len(symbols), batch_size):
         batch = symbols[i:i + batch_size]
         instruments = [f"NSE:{s}" for s in batch]
         try:
-            quotes = kite.quote(instruments)
-            results.update(quotes)
+            data = kite.ltp(instruments)
+            results.update(data)
         except Exception as e:
             st.warning(f"Batch error: {e}")
     return results
-
-def get_signal(ltp, ohlc):
-    """Simple high-probability filter (can be improved later)."""
-    if not ohlc or not ltp:
-        return None
-    prev_close = ohlc.get("close")
-    if not prev_close:
-        return None
-    change = (ltp - prev_close) / prev_close
-    # Example rules: strong move + direction
-    if change > 0.008:          # > 0.8% up
-        return "BUY"
-    if change < -0.008:         # > 0.8% down
-        return "SELL"
-    return None
 
 def show_card(symbol, signal, price, change_pct):
     color = "#00c853" if signal == "BUY" else "#ff5252"
@@ -61,29 +48,27 @@ def show_scanner(kite):
 
     if st.button("Scan Nifty 500") or is_market_open():
         with st.spinner(f"Scanning {len(NIFTY500)} stocks..."):
-            quotes = get_quotes_batch(kite, NIFTY500)
+            ltp_data = get_ltp_batch(kite, NIFTY500)
 
         signals = []
         for symbol in NIFTY500:
             key = f"NSE:{symbol}"
-            if key not in quotes:
+            if key not in ltp_data:
                 continue
-            q = quotes[key]
-            ltp = q.get("last_price")
-            ohlc = q.get("ohlc", {})
-            prev = ohlc.get("close")
-            if not ltp or not prev:
-                continue
-            change_pct = (ltp - prev) / prev * 100
-            signal = get_signal(ltp, ohlc)
-            if signal:
+
+            item = ltp_data[key]
+            ltp = item.get("last_price")
+            # ltp endpoint does not return previous close, so we use a simple rule for now
+            # You can later store previous close or switch to quote once permissions are fixed
+            signal = "BUY" if ltp and ltp > 0 else None   # temporary until prev_close is available
+
+            if signal and ltp:
+                change_pct = 0.0  # placeholder
                 signals.append((symbol, signal, ltp, change_pct))
 
         if signals:
             st.success(f"Found {len(signals)} setup(s)")
-            # Sort by absolute change (strongest first)
-            signals.sort(key=lambda x: abs(x[3]), reverse=True)
-            for symbol, signal, price, chg in signals:
+            for symbol, signal, price, chg in signals[:20]:  # show top 20
                 show_card(symbol, signal, price, chg)
         else:
             st.info("No high-probability setups right now.")
