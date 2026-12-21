@@ -3,7 +3,7 @@ import pandas as pd
 from datetime import datetime
 import pytz
 
-from scanner import show_scanner
+from scanner import scan_stocks
 from paper_trading import show_paper_trading
 
 try:
@@ -17,6 +17,7 @@ except ImportError:
     st.error("Could not load nifty500.py")
     nifty500_tickers = []
 
+# Session state
 if "paper_positions" not in st.session_state:
     st.session_state.paper_positions = []
 if "closed_trades" not in st.session_state:
@@ -46,20 +47,22 @@ def is_market_open():
 if st_autorefresh and is_market_open():
     st_autorefresh(interval=45000, key="auto_refresh")
 
+# Controls
 st.subheader("Trading Guru Scanner")
 
 strategy = st.selectbox(
     "Select Strategy",
-    options=[
+    [
         "Trade Guru Confluence",
         "Momentum + VWAP",
         "ORB 15min",
         "ORB 30min + VWAP",
         "Previous Day High/Low Breakout",
         "Narrow CPR Breakout",
-        "Gap & Go"
-    ],
-    index=0
+        "Gap & Go",
+        "RSI Divergence + BB Squeeze",
+        "EMA Crossover (20/50)"
+    ]
 )
 
 col1, col2, col3 = st.columns(3)
@@ -71,18 +74,19 @@ with col3:
     stop_loss_pct = st.number_input("Stop Loss (%)", value=0.8, step=0.1)
 
 auto_paper = st.checkbox("Auto Paper Trade Top 6", value=True)
-st.caption(f"Universe: {len(nifty500_tickers)} stocks | Strategy: {strategy}")
+st.caption(f"Universe: {len(nifty500_tickers)} stocks | Strategy: {strategy} | Daily Loss Limit: 2%")
 
+# Run Scan
 run_scan = st.button("Run Guru Scan", type="primary")
 if (run_scan or (st_autorefresh and is_market_open())) and not st.session_state.trading_disabled:
     if nifty500_tickers:
-        with st.spinner(f"Scanning with {strategy}..."):
+        with st.spinner("Scanning..."):
             df = scan_stocks(nifty500_tickers, strategy=strategy, min_change=min_change)
-
             if not df.empty:
                 st.success(f"Found {len(df)} high-probability setups")
                 display_cols = ["Symbol", "LTP", "Change %", "Rel Volume", "VWAP", "Signal", "Direction"]
-                st.dataframe(df[display_cols], use_container_width=True, hide_index=True)
+                available_cols = [c for c in display_cols if c in df.columns]
+                st.dataframe(df[available_cols], use_container_width=True, hide_index=True)
 
                 if auto_paper:
                     capital = st.session_state.equity_curve[-1]
@@ -105,9 +109,46 @@ if (run_scan or (st_autorefresh and is_market_open())) and not st.session_state.
                         })
                     st.success("Top 6 risk-managed paper trades added")
             else:
-                st.info("No stocks matched the selected strategy.")
+                st.info("No stocks matched the filters.")
 elif st.session_state.trading_disabled:
     st.warning("Trading disabled for today due to daily loss limit.")
 
+# Paper Trading
 st.divider()
 show_paper_trading()
+
+# Backtesting Engine
+st.divider()
+st.subheader("Backtesting Engine")
+
+bt_days = st.slider("Backtest Period (Days)", 10, 90, 30)
+if st.button("Run Backtest"):
+    with st.spinner("Running backtest (this may take 1–2 minutes)..."):
+        try:
+            from backtester import backtest_strategy
+            summary, trades_df, equity = backtest_strategy(
+                nifty500_tickers,
+                days=bt_days,
+                min_change=min_change,
+                stop_pct=stop_loss_pct,
+                target_r=2.0,
+                risk_pct=risk_per_trade
+            )
+
+            if "error" in summary:
+                st.error(summary["error"])
+            else:
+                st.success("Backtest Complete")
+                col1, col2, col3, col4 = st.columns(4)
+                col1.metric("Total Trades", summary["Total Trades"])
+                col2.metric("Win Rate", summary["Win Rate"])
+                col3.metric("Avg R", summary["Average R"])
+                col4.metric("Total P&L", f"₹{summary['Total P&L']:,.0f}")
+
+                st.subheader("Equity Curve (Backtest)")
+                st.line_chart(pd.DataFrame({"Equity": equity}))
+
+                st.subheader("Recent Trades")
+                st.dataframe(trades_df.tail(30), use_container_width=True, hide_index=True)
+        except Exception as e:
+            st.error(f"Backtest failed: {e}")
