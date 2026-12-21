@@ -12,4 +12,7 @@ st.set_page_config(
 )
 
 st.title("📈 StockSignal")
-st.caption("High
+st.caption("High Probability Intra-day Stock Scanner | Nifty 500")
+
+# Load secrets
+try:
