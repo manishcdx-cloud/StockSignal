@@ -99,3 +99,38 @@ elif st.session_state.trading_disabled:
 # Paper Trading
 st.divider()
 show_paper_trading()
+
+# =========================================================
+# Backtesting Engine
+# =========================================================
+st.divider()
+st.subheader("Backtesting Engine")
+
+bt_days = st.slider("Backtest Period (Days)", 10, 90, 30)
+if st.button("Run Backtest"):
+    with st.spinner("Running backtest (this may take 1–2 minutes)..."):
+        from backtester import backtest_strategy
+        summary, trades_df, equity = backtest_strategy(
+            nifty500_tickers,
+            days=bt_days,
+            min_change=min_change,
+            stop_pct=stop_loss_pct,
+            target_r=2.0,
+            risk_pct=risk_per_trade
+        )
+
+        if "error" in summary:
+            st.error(summary["error"])
+        else:
+            st.success("Backtest Complete")
+            col1, col2, col3, col4 = st.columns(4)
+            col1.metric("Total Trades", summary["Total Trades"])
+            col2.metric("Win Rate", summary["Win Rate"])
+            col3.metric("Avg R", summary["Average R"])
+            col4.metric("Total P&L", f"₹{summary['Total P&L']:,.0f}")
+
+            st.subheader("Equity Curve (Backtest)")
+            st.line_chart(pd.DataFrame({"Equity": equity}))
+
+            st.subheader("Recent Trades")
+            st.dataframe(trades_df.tail(30), use_container_width=True, hide_index=True)
