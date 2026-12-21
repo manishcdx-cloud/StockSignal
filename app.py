@@ -2,13 +2,12 @@ import streamlit as st
 from kiteconnect import KiteConnect
 from kiteconnect.exceptions import TokenException
 import pandas as pd
-from datetime import datetime, timedelta
 
 # =========================================================
-# Credentials
+# Credentials (matching your Streamlit Cloud secrets)
 # =========================================================
-API_KEY = st.secrets["kite"]["api_key"]
-API_SECRET = st.secrets["kite"]["api_secret"]
+API_KEY = st.secrets["KITE_API_KEY"]
+API_SECRET = st.secrets["KITE_API_SECRET"]
 
 kite = KiteConnect(api_key=API_KEY)
 
@@ -81,7 +80,6 @@ else:
     # =====================================================
     kite.set_access_token(st.session_state.access_token)
 
-    # Sidebar: User info + Logout
     try:
         profile = kite.profile()
         st.sidebar.success(f"Logged in as **{profile.get('user_name', 'User')}**")
@@ -98,10 +96,8 @@ else:
     # Scanner Logic
     # =====================================================
     st.success("Connected to Zerodha — Scanner is ready")
-
     st.subheader("Nifty 500 Intra-day Scanner")
 
-    # Simple scanner controls
     col1, col2, col3 = st.columns(3)
     with col1:
         min_change = st.number_input("Min % Change", value=1.0, step=0.5)
@@ -113,14 +109,10 @@ else:
     if scan_button:
         with st.spinner("Scanning Nifty 500 stocks..."):
             try:
-                # Get Nifty 500 instruments (you can cache this)
                 instruments = kite.instruments("NSE")
-                nifty500 = [i for i in instruments if i["segment"] == "NSE" and i["name"] and "NIFTY" not in i["tradingsymbol"]]
+                nifty500 = [i for i in instruments if i["segment"] == "NSE" and i.get("name")]
 
-                # Limit to a manageable number for demo (remove limit in production)
                 symbols = [f"NSE:{i['tradingsymbol']}" for i in nifty500[:100]]
-
-                # Fetch quotes
                 quotes = kite.quote(symbols)
 
                 results = []
@@ -132,11 +124,7 @@ else:
                     open_price = ohlc.get("open", 0)
                     volume = data.get("volume", 0)
 
-                    if open_price > 0:
-                        change_pct = ((ltp - open_price) / open_price) * 100
-                    else:
-                        change_pct = 0
-
+                    change_pct = ((ltp - open_price) / open_price) * 100 if open_price > 0 else 0
                     volume_lakhs = volume / 100000
 
                     if abs(change_pct) >= min_change and volume_lakhs >= min_volume:
@@ -151,8 +139,7 @@ else:
                         })
 
                 if results:
-                    df = pd.DataFrame(results)
-                    df = df.sort_values("Change %", ascending=False)
+                    df = pd.DataFrame(results).sort_values("Change %", ascending=False)
                     st.dataframe(df, use_container_width=True, hide_index=True)
                     st.caption(f"Found {len(df)} stocks matching criteria")
                 else:
@@ -160,6 +147,5 @@ else:
 
             except Exception as e:
                 st.error(f"Scan failed: {str(e)}")
-
     else:
         st.info("Set your filters and click **Run Scan** to start.")
