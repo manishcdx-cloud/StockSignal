@@ -1,7 +1,5 @@
 import yfinance as yf
 import pandas as pd
-from datetime import datetime
-import pytz
 
 def calculate_vwap(hist):
     typical = (hist["High"] + hist["Low"] + hist["Close"]) / 3
@@ -46,7 +44,6 @@ def scan_stocks(tickers, strategy="Momentum + VWAP", min_change=1.8):
             signal = None
             direction = None
 
-            # -------------------- Strategies --------------------
             if strategy == "Momentum + VWAP":
                 if abs(change_pct) >= min_change and rel_vol > 1.5:
                     direction = "BUY" if change_pct > 0 else "SELL"
@@ -109,4 +106,11 @@ def scan_stocks(tickers, strategy="Momentum + VWAP", min_change=1.8):
                     "Score": abs(change_pct) * rel_vol
                 })
 
-        except Exception
+        except Exception:
+            continue
+
+    if not candidates:
+        return pd.DataFrame()
+
+    df = pd.DataFrame(candidates).sort_values("Score", ascending=False).head(10)
+    return df.reset_index(drop=True)
