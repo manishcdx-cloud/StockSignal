@@ -2,25 +2,36 @@ import streamlit as st
 import pandas as pd
 import yfinance as yf
 
-# Safe import of paper trading
+# Load full Nifty 500 list from your file
+try:
+    from nifty500 import nifty500_tickers   # preferred name
+except ImportError:
+    try:
+        from nifty500 import NIFTY_500      # alternate common name
+        nifty500_tickers = NIFTY_500
+    except ImportError:
+        try:
+            from nifty500 import tickers
+            nifty500_tickers = tickers
+        except ImportError:
+            st.error("Could not import ticker list from nifty500.py")
+            nifty500_tickers = []
+
+# Optional paper trading
 try:
     from paper_trading import show_paper_trading
 except ImportError:
     show_paper_trading = None
 
-# Session state
 if "paper_positions" not in st.session_state:
     st.session_state.paper_positions = []
 
-# =========================================================
-# App Config
-# =========================================================
 st.set_page_config(page_title="StockSignal", page_icon="📈", layout="wide")
 st.title("StockSignal")
 st.caption("High Probability Intra-day Stock Scanner | Nifty 500")
 
 # =========================================================
-# Trading Guru Scanner
+# Scanner
 # =========================================================
 st.subheader("Trading Guru Scanner (Max 10 → Auto Top 6 Paper Trades)")
 
@@ -30,90 +41,33 @@ with col1:
 with col2:
     auto_paper = st.checkbox("Auto Paper Trade Top 6", value=True)
 
-scan_button = st.button("Run Guru Scan", type="primary")
+st.caption(f"Scanning **{len(nifty500_tickers)}** stocks from nifty500.py")
 
-nifty500_tickers = [
-    "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "INFY.NS", "ICICIBANK.NS",
-    "HINDUNILVR.NS", "ITC.NS", "SBIN.NS", "BHARTIARTL.NS", "KOTAKBANK.NS",
-    "LT.NS", "AXISBANK.NS", "ASIANPAINT.NS", "MARUTI.NS", "HCLTECH.NS",
-    "WIPRO.NS", "SUNPHARMA.NS", "TITAN.NS", "BAJFINANCE.NS", "NESTLEIND.NS",
-]
+if st.button("Run Guru Scan", type="primary"):
+    if not nifty500_tickers:
+        st.error("No tickers loaded from nifty500.py")
+    else:
+        with st.spinner(f"Scanning {len(nifty500_tickers)} stocks..."):
+            candidates = []
 
-if scan_button:
-    with st.spinner("Scanning with strict rules..."):
-        candidates = []
+            for ticker in nifty500_tickers:
+                try:
+                    # Ensure .NS suffix
+                    yf_ticker = ticker if ticker.endswith(".NS") else ticker + ".NS"
 
-        for ticker in nifty500_tickers:
-            try:
-                stock = yf.Ticker(ticker)
-                hist = stock.history(period="1d", interval="1m")
-                if hist.empty:
-                    continue
+                    hist = yf.Ticker(yf_ticker).history(period="1d", interval="1m")
+                    if hist.empty:
+                        continue
 
-                open_price = float(hist["Open"].iloc[0])
-                ltp = float(hist["Close"].iloc[-1])
-                volume = int(hist["Volume"].sum())
+                    open_p = float(hist["Open"].iloc[0])
+                    ltp = float(hist["Close"].iloc[-1])
+                    vol = int(hist["Volume"].sum())
 
-                if open_price <= 0:
-                    continue
+                    if open_p <= 0:
+                        continue
 
-                change_pct = ((ltp - open_price) / open_price) * 100
+                    chg = ((ltp - open_p) / open_p) * 100
 
-                if abs(change_pct) >= min_change and volume > 50000:
-                    score = abs(change_pct) * (volume / 1_000_000)
-                    candidates.append({
-                        "Symbol": ticker.replace(".NS", ""),
-                        "LTP": round(ltp, 2),
-                        "Change %": round(change_pct, 2),
-                        "Volume": volume,
-                        "Direction": "BUY" if change_pct > 0 else "SELL",
-                        "Score": round(score, 2)
-                    })
-            except Exception:
-                continue
-
-        if candidates:
-            df = pd.DataFrame(candidates).sort_values("Score", ascending=False).head(10)
-            st.success(f"Top {len(df)} setups found")
-            st.dataframe(df.drop(columns=["Score"]), use_container_width=True, hide_index=True)
-
-            if auto_paper:
-                top6 = df.head(6)
-                for trade in top6.to_dict("records"):
-                    position = {
-                        "Symbol": trade["Symbol"],
-                        "Side": trade["Direction"],
-                        "Entry Price": trade["LTP"],
-                        "Qty": 100,
-                        "Status": "OPEN"
-                    }
-                    st.session_state.paper_positions.append(position)
-                st.success("Top 6 automatically added to paper trading")
-        else:
-            st.warning("No stocks met the strict rules.")
-
-# =========================================================
-# Paper Trading (safe)
-# =========================================================
-st.divider()
-st.subheader("Paper Trading")
-
-# Show positions created by the scanner
-if st.session_state.paper_positions:
-    st.write("**Open Paper Positions**")
-    st.dataframe(
-        pd.DataFrame(st.session_state.paper_positions),
-        use_container_width=True,
-        hide_index=True
-    )
-else:
-    st.info("No paper positions yet. Run a scan with Auto Paper Trade enabled.")
-
-# Call your original paper_trading.py safely
-if show_paper_trading:
-    try:
-        show_paper_trading()
-    except Exception as e:
-        st.error("Error in paper_trading.py")
-        st.exception(e)
-        st.info("The built-in paper positions above are still available.")
+                    if abs(chg) >= min_change and vol > 50000:
+                        candidates.append({
+                            "Symbol": ticker
