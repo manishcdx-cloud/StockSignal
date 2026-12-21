@@ -65,9 +65,9 @@ def show_scanner(kite):
         progress.empty()
         status.empty()
 
-        # Sort by score and take max 3
+        # Sort by score and take top 10
         setups.sort(key=lambda x: x[1], reverse=True)
-        setups = setups[:3]
+        setups = setups[:10]
 
         st.markdown("### Overall Bias")
         st.info("Bias is determined per setup. No forced market bias when quality is low.")
@@ -76,8 +76,8 @@ def show_scanner(kite):
             st.warning("**None – stay flat**")
             st.caption("No setup scored ≥ 7/10. Prefer no trade.")
         else:
-            st.success(f"Found {len(setups)} high-quality setup(s) (max 3)")
+            st.success(f"Found {len(setups)} high-quality setup(s) (showing top 10)")
             for s in setups:
                 show_setup(*s)
 
-        st.caption("Strict mode: Only score ≥ 7 shown. Max 2-3 trades. No options.")
+        st.caption("Strict mode: Only score ≥ 7 shown. Top 10 max. No options.")
