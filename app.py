@@ -53,11 +53,19 @@ else:
         st.success("Market is Open")
     else:
         st.warning("Market is Closed")
+    
+    
+    
+    from scanner import show_scanner
 
-    # Placeholder for scanner
-    st.subheader("Scanner")
-    st.info("Scanner logic will go here. Next we can add Nifty 500 instruments + signal calculation.")
+# ... (keep all your existing login + market status code) ...
 
+    # Scanner
+    show_scanner(kite)
+
+    if st.button("Logout"):
+        st.session_state.access_token = None
+        st.rerun()
     if st.button("Logout"):
         st.session_state.access_token = None
         st.rerun()
