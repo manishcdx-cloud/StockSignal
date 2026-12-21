@@ -2,9 +2,4 @@ streamlit
 pandas
 numpy
 kiteconnect>=5.0.0
-pytz==2024
-plotly
-pandas-ta==0.3.14b
-requests==2.32.3
-python-dotenv==1.0.1
-yfinance
+pytz
