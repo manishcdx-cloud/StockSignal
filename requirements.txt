@@ -1,5 +1,5 @@
 streamlit
 pandas
 numpy
-kiteconnect>=5.0.0
+kiteconnect>=5.0.1
 pytz
