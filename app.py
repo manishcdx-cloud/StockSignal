@@ -51,6 +51,7 @@ st.subheader("Trading Guru Scanner")
 strategy = st.selectbox(
     "Select Strategy",
     options=[
+        "Trade Guru Confluence",
         "Momentum + VWAP",
         "ORB 15min",
         "ORB 30min + VWAP",
