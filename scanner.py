@@ -21,7 +21,7 @@ def get_previous_day_levels(symbol):
     except Exception:
         return None, None
 
-def scan_stocks(tickers, strategy="Momentum + VWAP", min_change=1.8):
+def scan_stocks(tickers, strategy="Trade Guru Confluence", min_change=1.8):
     candidates = []
 
     for ticker in tickers:
@@ -44,7 +44,45 @@ def scan_stocks(tickers, strategy="Momentum + VWAP", min_change=1.8):
             signal = None
             direction = None
 
-            if strategy == "Momentum + VWAP":
+            # -------------------- Strategies --------------------
+            if strategy == "Trade Guru Confluence":
+                score_points = 0
+                reasons = []
+
+                if abs(change_pct) >= min_change:
+                    score_points += 1
+                    reasons.append("Momentum")
+
+                if rel_vol > 1.5:
+                    score_points += 1
+                    reasons.append("High RelVol")
+
+                if (change_pct > 0 and above_vwap) or (change_pct < 0 and not above_vwap):
+                    score_points += 1
+                    reasons.append("VWAP")
+
+                or_high, or_low = get_opening_range(hist, 15)
+                if or_high and ((ltp > or_high and above_vwap) or (ltp < or_low and not above_vwap)):
+                    score_points += 1
+                    reasons.append("ORB15")
+
+                pdh, pdl = get_previous_day_levels(symbol)
+                if pdh and ((ltp > pdh and above_vwap) or (ltp < pdl and not above_vwap)):
+                    score_points += 1
+                    reasons.append("PDH/PDL")
+
+                if or_high and or_low:
+                    or_range = or_high - or_low
+                    day_range = hist["High"].max() - hist["Low"].min()
+                    if day_range > 0 and (or_range / day_range) < 0.3:
+                        score_points += 1
+                        reasons.append("Narrow CPR")
+
+                if score_points >= 3:
+                    direction = "BUY" if change_pct > 0 else "SELL"
+                    signal = " + ".join(reasons)
+
+            elif strategy == "Momentum + VWAP":
                 if abs(change_pct) >= min_change and rel_vol > 1.5:
                     direction = "BUY" if change_pct > 0 else "SELL"
                     if (direction == "BUY" and above_vwap) or (direction == "SELL" and not above_vwap):
@@ -103,7 +141,7 @@ def scan_stocks(tickers, strategy="Momentum + VWAP", min_change=1.8):
                     "VWAP": round(vwap, 2) if vwap else None,
                     "Signal": signal,
                     "Direction": direction,
-                    "Score": abs(change_pct) * rel_vol
+                    "Score": abs(change_pct) * rel_vol + (score_points * 5 if strategy == "Trade Guru Confluence" else 0)
                 })
 
         except Exception:
