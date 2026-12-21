@@ -2,7 +2,7 @@ import streamlit as st
 import pandas as pd
 import yfinance as yf
 
-# Load full Nifty 500 list
+# Load Nifty 500 list
 try:
     from nifty500 import nifty500_tickers
 except ImportError:
@@ -17,7 +17,6 @@ except ImportError:
             st.error("Could not import ticker list from nifty500.py")
             nifty500_tickers = []
 
-# Optional paper trading
 try:
     from paper_trading import show_paper_trading
 except ImportError:
@@ -30,9 +29,6 @@ st.set_page_config(page_title="StockSignal", page_icon="📈", layout="wide")
 st.title("StockSignal")
 st.caption("High Probability Intra-day Stock Scanner | Nifty 500")
 
-# =========================================================
-# Scanner
-# =========================================================
 st.subheader("Trading Guru Scanner (Max 10 → Auto Top 6 Paper Trades)")
 
 col1, col2 = st.columns(2)
@@ -96,9 +92,6 @@ if st.button("Run Guru Scan", type="primary"):
             else:
                 st.warning("No stocks met the strict rules.")
 
-# =========================================================
-# Paper Trading with Live P&L
-# =========================================================
 st.divider()
 st.subheader("Paper Trading (Live P&L)")
 
@@ -120,9 +113,27 @@ if st.session_state.paper_positions:
             pnl = (entry - current) * qty
 
         total_pnl += pnl
-        rows.append({
+
+        row = {
             "Symbol": pos["Symbol"],
             "Side": pos["Side"],
             "Entry": entry,
             "Current": round(current, 2),
             "Qty": qty,
+            "P&L": round(pnl, 2),
+            "Status": pos["Status"]
+        }
+        rows.append(row)
+
+    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    st.metric("Total Unrealized P&L", f"₹{total_pnl:,.2f}")
+else:
+    st.info("No paper positions yet. Run a scan with Auto Paper Trade enabled.")
+
+if show_paper_trading:
+    st.divider()
+    try:
+        show_paper_trading()
+    except Exception as e:
+        st.error("Error in original paper_trading.py")
+        st.exception(e)
