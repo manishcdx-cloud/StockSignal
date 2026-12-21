@@ -78,9 +78,10 @@ def show_scanner(kite):
             for idx, s in enumerate(top_setups, 1):
                 show_setup(*s, rank=idx)
 
-            if st.button("Execute Top 3 as Paper Trades"):
-                count = execute_top_trades(top_setups, max_trades=3)
-                st.success(f"Executed {count} paper trade(s) with SL.")
+            # Automatic paper trading of top 3
+            count = execute_top_trades(top_setups, max_trades=3)
+            if count > 0:
+                st.success(f"Automatically executed {count} paper trade(s) with SL.")
 
     st.divider()
     show_paper_trading()
