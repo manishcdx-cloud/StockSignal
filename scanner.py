@@ -1,3 +1,4 @@
+from paper_trading import execute_top_trades, show_paper_trading
 import streamlit as st
 import yfinance as yf
 from datetime import datetime
