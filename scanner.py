@@ -3,6 +3,7 @@ import yfinance as yf
 from datetime import datetime
 import pytz
 from nifty500 import NIFTY500
+from signals import get_quality_score
 
 def is_market_open():
     ist = pytz.timezone("Asia/Kolkata")
@@ -12,51 +13,71 @@ def is_market_open():
     t = now.time()
     return datetime.strptime("09:15", "%H:%M").time() <= t <= datetime.strptime("15:30", "%H:%M").time()
 
-def get_price(symbol):
+def fetch_data(symbol):
     try:
         ticker = yf.Ticker(f"{symbol}.NS")
-        data = ticker.history(period="1d", interval="5m")
-        if data.empty or len(data) < 2:
-            return None, None
-        ltp = data["Close"].iloc[-1]
-        prev = data["Close"].iloc[0]
-        change = ((ltp - prev) / prev * 100) if prev else 0
-        return float(ltp), float(change)
+        df = ticker.history(period="1d", interval="5m")
+        if df.empty or len(df) < 20:
+            return None
+        return df
     except Exception:
-        return None, None
+        return None
+
+def show_setup(symbol, score, direction, entry, stop, target):
+    color = "green" if direction == "BUY" else "red"
+    rr = abs(target - entry) / abs(entry - stop) if abs(entry - stop) > 0 else 0
+    st.markdown(f"""
+    **{symbol}** — :{color}[{direction}]  
+    Score: **{score}/10**  
+    Entry: ₹{entry:.2f} | Stop: ₹{stop:.2f} | Target: ₹{target:.2f}  
+    Risk-Reward: **1:{rr:.1f}**  
+    Recommendation: **Take** (only if it still holds structure)
+    """)
+    st.divider()
 
 def show_scanner(kite):
-    st.subheader("Nifty 500 Scanner")
+    st.subheader("Intraday Setup Scan")
+
+    ist = pytz.timezone("Asia/Kolkata")
+    now = datetime.now(ist)
+    st.caption(f"Current time: {now.strftime('%H:%M')} IST")
 
     if is_market_open():
         st.success("Market is Open")
     else:
-        st.warning("Market is Closed")
+        st.warning("Market is Closed — showing last available data")
 
-    st.write(f"Universe size: {len(NIFTY500)} stocks")
-
-    if st.button("Scan Full Nifty 500"):
-        signals = []
+    if st.button("Run Strict Scan"):
+        setups = []
         progress = st.progress(0)
         status = st.empty()
 
         for i, symbol in enumerate(NIFTY500):
             status.text(f"Scanning {symbol} ({i+1}/{len(NIFTY500)})")
-            ltp, change = get_price(symbol)
-            if ltp and abs(change) >= 0.8:  # 0.8% move threshold
-                signal = "BUY" if change > 0 else "SELL"
-                signals.append((symbol, signal, ltp, change))
+            df = fetch_data(symbol)
+            if df is not None:
+                result = get_quality_score(df)
+                if result[0] >= 7 and result[1] is not None:
+                    score, direction, entry, stop, target = result
+                    setups.append((symbol, score, direction, entry, stop, target))
             progress.progress((i + 1) / len(NIFTY500))
 
         progress.empty()
         status.empty()
 
-        if signals:
-            # Sort by absolute change (strongest first)
-            signals.sort(key=lambda x: abs(x[3]), reverse=True)
-            st.success(f"Found {len(signals)} high-probability setup(s)")
-            for symbol, signal, price, chg in signals:
-                color = "green" if signal == "BUY" else "red"
-                st.markdown(f"**{symbol}** — :{color}[{signal}] — ₹{price:.2f} ({chg:+.2f}%)")
+        # Sort by score and take max 3
+        setups.sort(key=lambda x: x[1], reverse=True)
+        setups = setups[:3]
+
+        st.markdown("### Overall Bias")
+        st.info("Bias is determined per setup. No forced market bias when quality is low.")
+
+        if not setups:
+            st.warning("**None – stay flat**")
+            st.caption("No setup scored ≥ 7/10. Prefer no trade.")
         else:
-            st.info("No stocks moved more than 0.8% right now.")
+            st.success(f"Found {len(setups)} high-quality setup(s) (max 3)")
+            for s in setups:
+                show_setup(*s)
+
+        st.caption("Strict mode: Only score ≥ 7 shown. Max 2-3 trades. No options.")
