@@ -1,9 +1,11 @@
 import streamlit as st
 from kiteconnect import KiteConnect
 from kiteconnect.exceptions import TokenException
+import pandas as pd
+from datetime import datetime, timedelta
 
 # =========================================================
-# 1. Load credentials (top of the file)
+# Credentials
 # =========================================================
 API_KEY = st.secrets["kite"]["api_key"]
 API_SECRET = st.secrets["kite"]["api_secret"]
@@ -11,7 +13,7 @@ API_SECRET = st.secrets["kite"]["api_secret"]
 kite = KiteConnect(api_key=API_KEY)
 
 # =========================================================
-# 2. Session state setup
+# Session state
 # =========================================================
 if "access_token" not in st.session_state:
     st.session_state.access_token = None
@@ -19,7 +21,7 @@ if "logged_in" not in st.session_state:
     st.session_state.logged_in = False
 
 # =========================================================
-# 3. Helper function
+# Token validity check
 # =========================================================
 def is_token_valid():
     if not st.session_state.access_token:
@@ -34,22 +36,32 @@ def is_token_valid():
         return False
 
 # =========================================================
-# 4. Login section (must come before any scanner logic)
+# App Config & Header
 # =========================================================
-st.title("StockSignal")
+st.set_page_config(page_title="StockSignal", page_icon="📈", layout="wide")
+
+st.title("📈 StockSignal")
 st.caption("High Probability Intra-day Stock Scanner | Nifty 500")
 
+# =========================================================
+# Login Section
+# =========================================================
 if not st.session_state.logged_in or not is_token_valid():
-    # Show login UI
+    st.session_state.logged_in = False
+    st.session_state.access_token = None
+
     st.subheader("Login to Zerodha")
     st.info("Session expired or not logged in. Please login again.")
 
     login_url = kite.login_url()
     st.markdown(f"[Click here to login]({login_url})")
 
-    request_token = st.text_input("Paste the request_token from the redirect URL:")
+    request_token = st.text_input(
+        "Paste the request_token from the redirect URL:",
+        key="request_token_input"
+    )
 
-    if st.button("Generate Session"):
+    if st.button("Generate Session", type="primary"):
         if not request_token:
             st.error("Please paste the request_token")
         else:
@@ -60,28 +72,27 @@ if not st.session_state.logged_in or not is_token_valid():
                 st.success("Login successful!")
                 st.rerun()
             except Exception as e:
-                st.error(f"Login failed: {e}")
+                st.error(f"Login failed: {str(e)}")
+                st.info("Make sure the request_token is fresh.")
 
 else:
     # =====================================================
-    # 5. User is logged in → put ALL your scanner code here
+    # Logged-in state
     # =====================================================
     kite.set_access_token(st.session_state.access_token)
 
-    # Optional: show logged-in user
+    # Sidebar: User info + Logout
     try:
         profile = kite.profile()
-        st.sidebar.success(f"Logged in as {profile.get('user_name', 'User')}")
+        st.sidebar.success(f"Logged in as **{profile.get('user_name', 'User')}**")
+        if st.sidebar.button("Logout"):
+            st.session_state.access_token = None
+            st.session_state.logged_in = False
+            st.rerun()
     except TokenException:
         st.session_state.logged_in = False
+        st.session_state.access_token = None
         st.rerun()
 
-    # -----------------------------------------------------
-    # YOUR EXISTING SCANNER CODE GOES HERE
-    # -----------------------------------------------------
-    st.write("### Scanner is ready")
-
-    # Example of where your old code should be:
-    # instruments = kite.instruments("NSE")
-    # quotes = kite.quote(...)
-    # ... all your existing StockSignal logic ...
+    # =====================================================
+    # Scanner Logic
