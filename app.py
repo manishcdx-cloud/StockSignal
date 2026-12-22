@@ -4,7 +4,7 @@ from datetime import datetime
 import pytz
 
 from scanner import scan_stocks
-from paper_trading import show_paper_trading
+from paper_trading import show_paper_trading, save_paper_data, load_paper_data
 
 try:
     from nifty500 import NIFTY500 as nifty500_tickers
@@ -25,6 +25,13 @@ if "daily_pnl" not in st.session_state:
     st.session_state.daily_pnl = 0.0
 if "trading_disabled" not in st.session_state:
     st.session_state.trading_disabled = False
+
+# Load persisted data on startup
+if not st.session_state.paper_positions and not st.session_state.closed_trades:
+    positions, closed, daily_pnl = load_paper_data()
+    st.session_state.paper_positions = positions
+    st.session_state.closed_trades = closed
+    st.session_state.daily_pnl = daily_pnl
 
 st.set_page_config(page_title="StockSignal", page_icon="📈", layout="wide")
 st.title("StockSignal")
@@ -130,61 +137,4 @@ if run_scan and not st.session_state.trading_disabled:
                             "Qty": qty,
                             "Stop Loss %": stop_loss_pct,
                             "Target R": 2.0,
-                            "Status": "OPEN"
-                        })
-                        added += 1
-
-                    if added:
-                        st.success(f"{added} new paper trades added")
-                    else:
-                        st.info("No new trades added (already holding these or none selected)")
-            else:
-                st.info("No stocks matched the filters.")
-elif st.session_state.trading_disabled:
-    st.warning("Trading disabled for today due to daily loss limit.")
-
-# Manual clear
-st.divider()
-if st.button("Clear All Open Paper Trades"):
-    st.session_state.paper_positions = []
-    st.success("All open paper trades cleared.")
-    st.rerun()
-
-# Paper Trading
-show_paper_trading()
-
-# Backtesting Engine
-st.divider()
-st.subheader("Backtesting Engine")
-
-bt_days = st.slider("Backtest Period (Days)", 10, 90, 30)
-if st.button("Run Backtest"):
-    with st.spinner("Running backtest (this may take 1–2 minutes)..."):
-        try:
-            from backtester import backtest_strategy
-            summary, trades_df, equity = backtest_strategy(
-                nifty500_tickers,
-                days=bt_days,
-                min_change=min_change,
-                stop_pct=stop_loss_pct,
-                target_r=2.0,
-                risk_pct=risk_per_trade
-            )
-
-            if "error" in summary:
-                st.error(summary["error"])
-            else:
-                st.success("Backtest Complete")
-                col1, col2, col3, col4 = st.columns(4)
-                col1.metric("Total Trades", summary["Total Trades"])
-                col2.metric("Win Rate", summary["Win Rate"])
-                col3.metric("Avg R", summary["Average R"])
-                col4.metric("Total P&L", f"₹{summary['Total P&L']:,.0f}")
-
-                st.subheader("Equity Curve (Backtest)")
-                st.line_chart(pd.DataFrame({"Equity": equity}))
-
-                st.subheader("Recent Trades")
-                st.dataframe(trades_df.tail(30), use_container_width=True, hide_index=True)
-        except Exception as e:
-            st.error(f"Backtest failed: {e}")
+                            "
