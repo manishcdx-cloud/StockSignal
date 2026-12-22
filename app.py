@@ -7,11 +7,6 @@ from scanner import scan_stocks
 from paper_trading import show_paper_trading
 
 try:
-    from streamlit_autorefresh import st_autorefresh
-except ImportError:
-    st_autorefresh = None
-
-try:
     from nifty500 import NIFTY500 as nifty500_tickers
 except ImportError:
     st.error("Could not load nifty500.py")
@@ -44,9 +39,6 @@ def is_market_open():
     market_close = now.replace(hour=15, minute=30, second=0, microsecond=0)
     return market_open <= now <= market_close
 
-if st_autorefresh and is_market_open():
-    st_autorefresh(interval=45000, key="auto_refresh")
-
 # Controls
 st.subheader("Trading Guru Scanner")
 
@@ -73,14 +65,13 @@ with col2:
 with col3:
     stop_loss_pct = st.number_input("Stop Loss (%)", value=0.8, step=0.1)
 
-auto_paper = st.checkbox("Auto Paper Trade Top 6 (only on manual scan)", value=True)
+auto_paper = st.checkbox("Auto Paper Trade Top 6 on Scan", value=True)
 st.caption(f"Universe: {len(nifty500_tickers)} stocks | Strategy: {strategy} | Daily Loss Limit: 2%")
 
-# Run Scan
+# Scan only on button click
 run_scan = st.button("Run Guru Scan", type="primary")
 
-should_scan = run_scan or (st_autorefresh and is_market_open())
-if should_scan and not st.session_state.trading_disabled:
+if run_scan and not st.session_state.trading_disabled:
     if nifty500_tickers:
         with st.spinner("Scanning..."):
             df = scan_stocks(nifty500_tickers, strategy=strategy, min_change=min_change)
@@ -90,23 +81,25 @@ if should_scan and not st.session_state.trading_disabled:
                 available_cols = [c for c in display_cols if c in df.columns]
                 st.dataframe(df[available_cols], use_container_width=True, hide_index=True)
 
-                # ONLY add paper trades on manual button click
-                if auto_paper and run_scan:
+                # Add paper trades only on this scan, keep existing ones
+                if auto_paper:
                     capital = st.session_state.equity_curve[-1]
                     risk_amount = capital * (risk_per_trade / 100.0)
-
-                    existing_symbols = [p["Symbol"] for p in st.session_state.paper_positions]
+                    existing_symbols = {p["Symbol"] for p in st.session_state.paper_positions}
                     added = 0
+
                     for _, row in df.head(6).iterrows():
-                        if row["Symbol"] in existing_symbols:
-                            continue
+                        symbol = row["Symbol"]
+                        if symbol in existing_symbols:
+                            continue  # keep existing position, don't duplicate
+
                         entry = row["LTP"]
                         sl_distance = entry * (stop_loss_pct / 100.0)
                         qty = int(risk_amount / sl_distance) if sl_distance > 0 else 1
                         qty = max(qty, 1)
 
                         st.session_state.paper_positions.append({
-                            "Symbol": row["Symbol"],
+                            "Symbol": symbol,
                             "Side": row["Direction"],
                             "Entry Price": entry,
                             "Qty": qty,
@@ -115,23 +108,24 @@ if should_scan and not st.session_state.trading_disabled:
                             "Status": "OPEN"
                         })
                         added += 1
+
                     if added:
                         st.success(f"{added} new paper trades added")
                     else:
-                        st.info("No new trades added (duplicates skipped or none selected)")
+                        st.info("No new trades added (already holding these or none selected)")
             else:
                 st.info("No stocks matched the filters.")
 elif st.session_state.trading_disabled:
     st.warning("Trading disabled for today due to daily loss limit.")
 
-# Manual clear button
+# Manual clear
 st.divider()
 if st.button("Clear All Open Paper Trades"):
     st.session_state.paper_positions = []
     st.success("All open paper trades cleared.")
     st.rerun()
 
-# Paper Trading
+# Paper Trading (positions are retained across scans)
 show_paper_trading()
 
 # Backtesting Engine
