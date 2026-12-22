@@ -219,4 +219,73 @@ def scan_stocks(tickers, strategy="Trade Guru Confluence", min_change=1.5, stop_
 
                 if score >= 8:
                     direction = proposed_dir
-                    signal = "
+                    signal = " + ".join(reasons)
+
+            elif strategy == "Supertrend":
+                signal, direction = strategy_supertrend(today_hist)
+                if signal and (not higher_timeframe_bias(today_hist, direction) or rel_vol < 1.4):
+                    signal = None
+
+            elif strategy == "MACD Crossover":
+                signal, direction = strategy_macd(full_hist)
+                if signal and (not higher_timeframe_bias(today_hist, direction) or rel_vol < 1.4):
+                    signal = None
+
+            elif strategy == "Volume Breakout":
+                if rel_vol > 2.2 and abs(change_pct) >= min_change:
+                    direction = "BUY" if change_pct > 0 else "SELL"
+                    if ((direction == "BUY" and above_vwap) or (direction == "SELL" and not above_vwap)) and higher_timeframe_bias(today_hist, direction):
+                        signal = "Volume Breakout"
+
+            elif strategy == "ORB 15min":
+                or_high, or_low = get_opening_range(today_hist, 15)
+                if or_high and ltp > or_high and above_vwap and rel_vol > 1.6 and higher_timeframe_bias(today_hist, "BUY"):
+                    signal = "ORB 15 Long"
+                    direction = "BUY"
+                elif or_low and ltp < or_low and not above_vwap and rel_vol > 1.6 and higher_timeframe_bias(today_hist, "SELL"):
+                    signal = "ORB 15 Short"
+                    direction = "SELL"
+
+            elif strategy == "Momentum + VWAP":
+                if abs(change_pct) >= min_change and rel_vol > 1.7:
+                    direction = "BUY" if change_pct > 0 else "SELL"
+                    if ((direction == "BUY" and above_vwap) or (direction == "SELL" and not above_vwap)) and higher_timeframe_bias(today_hist, direction):
+                        signal = "Momentum + HTF"
+
+            if signal and direction:
+                stop_price = calculate_best_stop(
+                    today_hist,
+                    entry=ltp,
+                    direction=direction,
+                    atr_multiplier=1.6,
+                    structure_lookback=12
+                )
+                target_price = calculate_target(ltp, stop_price, direction, target_r=2.0)
+
+                if target_price is None:
+                    continue
+
+                candidates.append({
+                    "Symbol": symbol,
+                    "LTP": round(ltp, 2),
+                    "Entry": round(ltp, 2),
+                    "Stop Loss": stop_price,
+                    "Target": target_price,
+                    "Change %": round(change_pct, 2),
+                    "Rel Volume": round(rel_vol, 2),
+                    "VWAP": round(vwap, 2) if vwap else None,
+                    "Signal": signal,
+                    "Direction": direction,
+                    "Score": score if strategy == "Trade Guru Confluence" else None,
+                    "Stop Method": "ATR+Structure"
+                })
+
+        except Exception:
+            continue
+
+    df = pd.DataFrame(candidates)
+    if not df.empty and "Score" in df.columns:
+        df = df.sort_values(by=["Score", "Rel Volume"], ascending=[False, False])
+    elif not df.empty:
+        df = df.sort_values(by="Rel Volume", ascending=False)
+    return df
