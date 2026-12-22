@@ -61,6 +61,8 @@ def show_paper_trading():
             })
             st.session_state.daily_pnl += pnl
         else:
+            pos["Stop Price"] = round(stop_price, 2)
+            pos["Target Price"] = round(target_price, 2)
             still_open.append(pos)
 
     st.session_state.paper_positions = still_open
@@ -93,6 +95,8 @@ def show_paper_trading():
                 "Symbol": pos["Symbol"],
                 "Side": side,
                 "Entry": round(entry, 2),
+                "Stop Loss": pos.get("Stop Price", "-"),
+                "Target": pos.get("Target Price", "-"),
                 "Current": round(current, 2),
                 "Qty": qty,
                 "P&L": round(pnl, 2)
