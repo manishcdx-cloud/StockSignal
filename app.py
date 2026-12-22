@@ -26,14 +26,13 @@ if "daily_pnl" not in st.session_state:
 if "trading_disabled" not in st.session_state:
     st.session_state.trading_disabled = False
 
-# Load persisted data on startup
 if not st.session_state.paper_positions and not st.session_state.closed_trades:
     positions, closed, daily_pnl = load_paper_data()
     st.session_state.paper_positions = positions
     st.session_state.closed_trades = closed
     st.session_state.daily_pnl = daily_pnl
 
-st.set_page_config(page_title="StockSignal", page_icon="📈", layout="wide")
+st.set_page_config(page_title="StockSignal", page_icon="StockSignal", layout="wide")
 st.title("StockSignal")
 st.caption("High Probability Intra-day Stock Scanner | Nifty 500")
 
@@ -60,61 +59,66 @@ strategy = st.selectbox(
         "Narrow CPR Breakout",
         "Gap & Go",
         "RSI Divergence + BB Squeeze",
-        "EMA Crossover (20/50)"
+        "EMA Crossover (20/50)",
+        "Supertrend",
+        "MACD Crossover",
+        "Volume Breakout"
     ]
 )
 
-col1, col2, col3 = st.columns(3)
-with col1:
-    min_change = st.number_input("Min % Change", value=1.8, step=0.1)
-with col2:
-    risk_per_trade = st.number_input("Risk per Trade (%)", value=1.0, step=0.1)
-with col3:
-    stop_loss_pct = st.number_input("Stop Loss (%)", value=0.8, step=0.1)
+# Fixed professional risk parameters
+min_change = 1.5
+risk_per_trade = 0.5
+stop_loss_pct = 0.6
+
+capital = st.number_input(
+    "Capital (₹)",
+    min_value=50000,
+    max_value=10000000,
+    value=500000,
+    step=50000
+)
+
+st.markdown(f"""
+**Risk Settings (Fixed)**  
+- Min % Change: **{min_change}%**  
+- Risk per Trade: **{risk_per_trade}%** of capital  
+- Stop Loss: **{stop_loss_pct}%**
+""")
 
 auto_paper = st.checkbox("Auto Paper Trade Top 6 on Scan", value=True)
 st.caption(f"Universe: {len(nifty500_tickers)} stocks | Strategy: {strategy} | Daily Loss Limit: 2%")
 
-# Scan only on button click
 run_scan = st.button("Run Guru Scan", type="primary")
 
 if run_scan and not st.session_state.trading_disabled:
     if nifty500_tickers:
         with st.spinner("Scanning..."):
-            df = scan_stocks(nifty500_tickers, strategy=strategy, min_change=min_change)
+            df = scan_stocks(nifty500_tickers, strategy=strategy, min_change=min_change, stop_pct=stop_loss_pct)
             if not df.empty:
                 st.success(f"Found {len(df)} high-probability setups")
 
-                def calc_levels(row):
-                    entry = row["LTP"]
-                    side = row.get("Direction", "BUY")
-                    if side == "BUY":
-                        stop = entry * (1 - stop_loss_pct / 100)
-                        risk = entry - stop
-                        target = entry + risk * 2.0
-                    else:
-                        stop = entry * (1 + stop_loss_pct / 100)
-                        risk = stop - entry
-                        target = entry - risk * 2.0
-                    return pd.Series({
-                        "Entry": round(entry, 2),
-                        "Stop Loss": round(stop, 2),
-                        "Target": round(target, 2)
-                    })
+                def calc_shares(row):
+                    try:
+                        risk_amount = capital * (risk_per_trade / 100)
+                        risk_per_share = abs(row["Entry"] - row["Stop Loss"])
+                        if risk_per_share <= 0:
+                            return 0
+                        shares = int(risk_amount / risk_per_share)
+                        return max(shares, 0)
+                    except Exception:
+                        return 0
 
-                levels = df.apply(calc_levels, axis=1)
-                df = pd.concat([df, levels], axis=1)
+                df["Shares"] = df.apply(calc_shares, axis=1)
 
                 display_cols = [
-                    "Symbol", "Entry", "Stop Loss", "Target",
-                    "Change %", "Rel Volume", "VWAP", "Signal", "Direction"
+                    "Symbol", "Direction", "Entry", "Stop Loss", "Target", "Shares",
+                    "Change %", "Rel Volume", "Signal", "Score"
                 ]
                 available_cols = [c for c in display_cols if c in df.columns]
                 st.dataframe(df[available_cols], use_container_width=True, hide_index=True)
 
                 if auto_paper:
-                    capital = st.session_state.equity_curve[-1]
-                    risk_amount = capital * (risk_per_trade / 100.0)
                     existing_symbols = {p["Symbol"] for p in st.session_state.paper_positions}
                     added = 0
 
@@ -123,15 +127,12 @@ if run_scan and not st.session_state.trading_disabled:
                         if symbol in existing_symbols:
                             continue
 
-                        entry = row["LTP"]
-                        sl_distance = entry * (stop_loss_pct / 100.0)
-                        qty = int(risk_amount / sl_distance) if sl_distance > 0 else 1
-                        qty = max(qty, 1)
+                        qty = int(row["Shares"]) if row["Shares"] > 0 else 1
 
                         st.session_state.paper_positions.append({
                             "Symbol": symbol,
                             "Side": row["Direction"],
-                            "Entry Price": entry,
+                            "Entry Price": row["Entry"],
                             "Qty": qty,
                             "Stop Loss %": stop_loss_pct,
                             "Target R": 2.0,
