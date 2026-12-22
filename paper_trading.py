@@ -36,7 +36,6 @@ def save_paper_data(positions, closed, daily_pnl):
 def show_paper_trading():
     st.subheader("Paper Trading Dashboard")
 
-    # Ensure data is loaded
     if "paper_positions" not in st.session_state:
         st.session_state.paper_positions = []
     if "closed_trades" not in st.session_state:
@@ -47,7 +46,6 @@ def show_paper_trading():
     positions = st.session_state.paper_positions
     closed = st.session_state.closed_trades
 
-    # Process open positions for exits
     still_open = []
     for pos in positions:
         symbol = pos.get("Symbol", "")
@@ -100,10 +98,8 @@ def show_paper_trading():
     st.session_state.paper_positions = still_open
     st.session_state.closed_trades = closed
 
-    # Save after any changes
     save_paper_data(still_open, closed, st.session_state.daily_pnl)
 
-    # Daily Loss Limit Check
     starting = st.session_state.get("starting_capital", 100000)
     daily_loss_pct = (st.session_state.daily_pnl / starting) * 100
     if daily_loss_pct <= -2.0:
@@ -112,7 +108,6 @@ def show_paper_trading():
     else:
         st.session_state.trading_disabled = False
 
-    # Open Positions Display
     if still_open:
         st.write("**Open Positions**")
         open_rows = []
@@ -141,7 +136,6 @@ def show_paper_trading():
         st.dataframe(pd.DataFrame(open_rows), use_container_width=True, hide_index=True)
         st.metric("Unrealized P&L", f"₹{unrealized:,.2f}")
 
-    # Performance Stats + Historical Journal
     if closed:
         st.subheader("Performance Stats")
         df_closed = pd.DataFrame(closed)
