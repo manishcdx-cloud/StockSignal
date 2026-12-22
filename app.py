@@ -66,10 +66,9 @@ strategy = st.selectbox(
     ]
 )
 
-# Fixed professional risk parameters
+# Updated risk parameters
 min_change = 1.5
 risk_per_trade = 0.5
-stop_loss_pct = 0.6
 
 capital = st.number_input(
     "Capital (₹)",
@@ -79,11 +78,11 @@ capital = st.number_input(
     step=50000
 )
 
-st.markdown(f"""
-**Risk Settings (Fixed)**  
-- Min % Change: **{min_change}%**  
-- Risk per Trade: **{risk_per_trade}%** of capital  
-- Stop Loss: **{stop_loss_pct}%**
+st.markdown("""
+**Risk Settings**  
+- Min % Change: **1.5%**  
+- Risk per Trade: **0.5%** of capital  
+- Stop Loss: **ATR + Structure** (Best Method)
 """)
 
 auto_paper = st.checkbox("Auto Paper Trade Top 6 on Scan", value=True)
@@ -94,7 +93,7 @@ run_scan = st.button("Run Guru Scan", type="primary")
 if run_scan and not st.session_state.trading_disabled:
     if nifty500_tickers:
         with st.spinner("Scanning..."):
-            df = scan_stocks(nifty500_tickers, strategy=strategy, min_change=min_change, stop_pct=stop_loss_pct)
+            df = scan_stocks(nifty500_tickers, strategy=strategy, min_change=min_change)
             if not df.empty:
                 st.success(f"Found {len(df)} high-probability setups")
 
@@ -133,11 +132,13 @@ if run_scan and not st.session_state.trading_disabled:
                             "Symbol": symbol,
                             "Side": row["Direction"],
                             "Entry Price": row["Entry"],
+                            "Stop Price": row["Stop Loss"],
+                            "Target Price": row["Target"],
                             "Qty": qty,
-                            "Stop Loss %": stop_loss_pct,
                             "Target R": 2.0,
                             "Status": "OPEN",
-                            "Entry Time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                            "Entry Time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            "Stop Method": "ATR+Structure"
                         })
                         added += 1
 
@@ -177,7 +178,7 @@ if st.button("Run Backtest"):
                 nifty500_tickers,
                 days=bt_days,
                 min_change=min_change,
-                stop_pct=stop_loss_pct,
+                stop_pct=1.2,  # fallback for backtester if needed
                 target_r=2.0,
                 risk_pct=risk_per_trade
             )
