@@ -5,3 +5,4 @@ kiteconnect>=5.0.1
 yfinance
 pytz
 streamlit-autorefresh
+plotly
