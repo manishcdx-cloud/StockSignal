@@ -57,20 +57,25 @@ def show_paper_trading():
         entry = pos.get("Entry Price", 0)
         qty = pos.get("Qty", 0)
         side = pos.get("Side", "BUY")
-        stop_pct = pos.get("Stop Loss %", 0.8)
         target_r = pos.get("Target R", 2.0)
 
+        # Prefer stored ATR+Structure stop price
+        if "Stop Price" in pos and pos["Stop Price"]:
+            stop_price = float(pos["Stop Price"])
+        else:
+            # Fallback
+            stop_pct = 1.2
+            stop_price = entry * (1 - stop_pct / 100) if side == "BUY" else entry * (1 + stop_pct / 100)
+
         if side == "BUY":
-            stop_price = entry * (1 - stop_pct / 100)
             risk = entry - stop_price
-            target_price = entry + risk * target_r
+            target_price = entry + risk * target_r if risk > 0 else entry * 1.02
             pnl = (current - entry) * qty
             hit_target = current >= target_price
             hit_stop = current <= stop_price
         else:
-            stop_price = entry * (1 + stop_pct / 100)
             risk = stop_price - entry
-            target_price = entry - risk * target_r
+            target_price = entry - risk * target_r if risk > 0 else entry * 0.98
             pnl = (entry - current) * qty
             hit_target = current <= target_price
             hit_stop = current >= stop_price
