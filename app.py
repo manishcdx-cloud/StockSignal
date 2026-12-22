@@ -359,9 +359,9 @@ show_paper_trading()
 st.divider()
 st.subheader("Backtesting Engine")
 
-bt_days = st.slider("Backtest Period (Days)", 10, 90, 30)
+bt_days = st.slider("Backtest Period (Days)", 10, 60, 20)
 if st.button("Run Backtest"):
-    with st.spinner("Running backtest (this may take 1–2 minutes)..."):
+    with st.spinner("Running backtest (this may take 1–3 minutes)..."):
         try:
             from backtester import backtest_strategy
             summary, trades_df, equity = backtest_strategy(
@@ -383,10 +383,10 @@ if st.button("Run Backtest"):
                 col3.metric("Avg R", summary["Average R"])
                 col4.metric("Total P&L", f"₹{summary['Total P&L']:,.0f}")
 
-                st.subheader("Equity Curve (Backtest)")
+                st.subheader("Equity Curve")
                 st.line_chart(pd.DataFrame({"Equity": equity}))
 
                 st.subheader("Recent Trades")
-                st.dataframe(trades_df.tail(30), use_container_width=True, hide_index=True)
+                st.dataframe(trades_df.tail(40), use_container_width=True, hide_index=True)
         except Exception as e:
             st.error(f"Backtest failed: {e}")
