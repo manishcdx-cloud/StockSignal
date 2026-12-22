@@ -85,7 +85,6 @@ if run_scan and not st.session_state.trading_disabled:
             if not df.empty:
                 st.success(f"Found {len(df)} high-probability setups")
 
-                # Add Entry, Stop Loss, and Target columns
                 def calc_levels(row):
                     entry = row["LTP"]
                     side = row.get("Direction", "BUY")
@@ -113,7 +112,6 @@ if run_scan and not st.session_state.trading_disabled:
                 available_cols = [c for c in display_cols if c in df.columns]
                 st.dataframe(df[available_cols], use_container_width=True, hide_index=True)
 
-                # Add paper trades only on this scan, keep existing ones
                 if auto_paper:
                     capital = st.session_state.equity_curve[-1]
                     risk_amount = capital * (risk_per_trade / 100.0)
@@ -137,4 +135,66 @@ if run_scan and not st.session_state.trading_disabled:
                             "Qty": qty,
                             "Stop Loss %": stop_loss_pct,
                             "Target R": 2.0,
-                            "
+                            "Status": "OPEN",
+                            "Entry Time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        })
+                        added += 1
+
+                    save_paper_data(
+                        st.session_state.paper_positions,
+                        st.session_state.closed_trades,
+                        st.session_state.daily_pnl
+                    )
+
+                    if added:
+                        st.success(f"{added} new paper trades added")
+                    else:
+                        st.info("No new trades added (already holding these or none selected)")
+            else:
+                st.info("No stocks matched the filters.")
+elif st.session_state.trading_disabled:
+    st.warning("Trading disabled for today due to daily loss limit.")
+
+st.divider()
+if st.button("Clear All Open Paper Trades"):
+    st.session_state.paper_positions = []
+    save_paper_data([], st.session_state.closed_trades, st.session_state.daily_pnl)
+    st.success("All open paper trades cleared.")
+    st.rerun()
+
+show_paper_trading()
+
+st.divider()
+st.subheader("Backtesting Engine")
+
+bt_days = st.slider("Backtest Period (Days)", 10, 90, 30)
+if st.button("Run Backtest"):
+    with st.spinner("Running backtest (this may take 1–2 minutes)..."):
+        try:
+            from backtester import backtest_strategy
+            summary, trades_df, equity = backtest_strategy(
+                nifty500_tickers,
+                days=bt_days,
+                min_change=min_change,
+                stop_pct=stop_loss_pct,
+                target_r=2.0,
+                risk_pct=risk_per_trade
+            )
+
+            if "error" in summary:
+                st.error(summary["error"])
+            else:
+                st.success("Backtest Complete")
+                col1, col2, col3, col4 = st.columns(4)
+                col1.metric("Total Trades", summary["Total Trades"])
+                col2.metric("Win Rate", summary["Win Rate"])
+                col3.metric("Avg R", summary["Average R"])
+                col4.metric("Total P&L", f"₹{summary['Total P&L']:,.0f}")
+
+                st.subheader("Equity Curve (Backtest)")
+                st.line_chart(pd.DataFrame({"Equity": equity}))
+
+                st.subheader("Recent Trades")
+                st.dataframe(trades_df.tail(30), use_container_width=True, hide_index=True)
+        except Exception as e:
+            st.error(f"Backtest failed: {e}")
