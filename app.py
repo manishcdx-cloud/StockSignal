@@ -30,8 +30,10 @@ if "daily_pnl" not in st.session_state:
     st.session_state.daily_pnl = 0.0
 if "trading_disabled" not in st.session_state:
     st.session_state.trading_disabled = False
+if "show_all_strategies" not in st.session_state:
+    st.session_state.show_all_strategies = False
 
-st.set_page_config(page_title="StockSignal", page_icon="📈", layout="wide")
+st.set_page_config(page_title="StockSignal", page_icon="StockSignal", layout="wide")
 st.title("StockSignal")
 st.caption("High Probability Intra-day Stock Scanner | Nifty 500")
 
@@ -110,6 +112,57 @@ if (run_scan or (st_autorefresh and is_market_open())) and not st.session_state.
                     st.success("Top 6 risk-managed paper trades added")
             else:
                 st.info("No stocks matched the filters.")
+
+            # ==================== MULTI-STRATEGY TOP-2 ====================
+            ALL_STRATEGIES = [
+                "Trade Guru Confluence",
+                "Momentum + VWAP",
+                "ORB 15min",
+                "ORB 30min + VWAP",
+                "Previous Day High/Low Breakout",
+                "Narrow CPR Breakout",
+                "Gap & Go",
+                "RSI Divergence + BB Squeeze",
+                "EMA Crossover (20/50)"
+            ]
+
+            col_toggle, _ = st.columns([1, 4])
+            with col_toggle:
+                if st.button("Show / Hide Top 2 per Strategy", key="toggle_multi"):
+                    st.session_state.show_all_strategies = not st.session_state.show_all_strategies
+
+            if st.session_state.show_all_strategies:
+                st.subheader("Top 2 Stocks per Strategy")
+                st.caption("Independent of the dropdown selection above.")
+
+                multi_results = {}
+                progress = st.progress(0)
+
+                for idx, strat in enumerate(ALL_STRATEGIES):
+                    df_strat = scan_stocks(
+                        nifty500_tickers,
+                        strategy=strat,
+                        min_change=min_change
+                    )
+                    if not df_strat.empty:
+                        multi_results[strat] = df_strat.head(2)
+                    else:
+                        multi_results[strat] = pd.DataFrame()
+
+                    progress.progress((idx + 1) / len(ALL_STRATEGIES))
+
+                progress.empty()
+
+                for strat, df_top in multi_results.items():
+                    with st.expander(f"**{strat}**  ({len(df_top)} matches)", expanded=False):
+                        if df_top.empty:
+                            st.info("No stocks matched.")
+                        else:
+                            display_cols = ["Symbol", "LTP", "Change %", "Rel Volume", "VWAP", "Signal", "Direction"]
+                            available = [c for c in display_cols if c in df_top.columns]
+                            st.dataframe(df_top[available], use_container_width=True, hide_index=True)
+            # ================================================================
+
 elif st.session_state.trading_disabled:
     st.warning("Trading disabled for today due to daily loss limit.")
 
@@ -143,7 +196,7 @@ if st.button("Run Backtest"):
                 col1.metric("Total Trades", summary["Total Trades"])
                 col2.metric("Win Rate", summary["Win Rate"])
                 col3.metric("Avg R", summary["Average R"])
-                col4.metric("Total P&L", f"₹{summary['Total P&L']:,.0f}")
+                col4.metric("Total P&L", f"Rs{summary['Total P&L']:,.0f}")
 
                 st.subheader("Equity Curve (Backtest)")
                 st.line_chart(pd.DataFrame({"Equity": equity}))
