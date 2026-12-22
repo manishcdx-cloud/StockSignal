@@ -2,10 +2,41 @@ import streamlit as st
 import pandas as pd
 import yfinance as yf
 from datetime import datetime
+import json
+import os
+
+DATA_FILE = "paper_data.json"
+
+def load_paper_data():
+    if os.path.exists(DATA_FILE):
+        try:
+            with open(DATA_FILE, "r") as f:
+                data = json.load(f)
+                return (
+                    data.get("paper_positions", []),
+                    data.get("closed_trades", []),
+                    data.get("daily_pnl", 0.0)
+                )
+        except Exception:
+            pass
+    return [], [], 0.0
+
+def save_paper_data(positions, closed, daily_pnl):
+    data = {
+        "paper_positions": positions,
+        "closed_trades": closed,
+        "daily_pnl": daily_pnl
+    }
+    try:
+        with open(DATA_FILE, "w") as f:
+            json.dump(data, f, indent=2, default=str)
+    except Exception as e:
+        st.warning(f"Could not save paper data: {e}")
 
 def show_paper_trading():
     st.subheader("Paper Trading Dashboard")
 
+    # Ensure data is loaded
     if "paper_positions" not in st.session_state:
         st.session_state.paper_positions = []
     if "closed_trades" not in st.session_state:
@@ -57,7 +88,8 @@ def show_paper_trading():
                 "P&L": round(pnl, 2),
                 "R": round(r_multiple, 2),
                 "Result": "WIN" if pnl > 0 else "LOSS",
-                "Time": datetime.now().strftime("%H:%M")
+                "Entry Time": pos.get("Entry Time", "N/A"),
+                "Exit Time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             })
             st.session_state.daily_pnl += pnl
         else:
@@ -66,6 +98,10 @@ def show_paper_trading():
             still_open.append(pos)
 
     st.session_state.paper_positions = still_open
+    st.session_state.closed_trades = closed
+
+    # Save after any changes
+    save_paper_data(still_open, closed, st.session_state.daily_pnl)
 
     # Daily Loss Limit Check
     starting = st.session_state.get("starting_capital", 100000)
@@ -99,12 +135,13 @@ def show_paper_trading():
                 "Target": pos.get("Target Price", "-"),
                 "Current": round(current, 2),
                 "Qty": qty,
-                "P&L": round(pnl, 2)
+                "P&L": round(pnl, 2),
+                "Entry Time": pos.get("Entry Time", "N/A")
             })
         st.dataframe(pd.DataFrame(open_rows), use_container_width=True, hide_index=True)
         st.metric("Unrealized P&L", f"₹{unrealized:,.2f}")
 
-    # Performance Stats
+    # Performance Stats + Historical Journal
     if closed:
         st.subheader("Performance Stats")
         df_closed = pd.DataFrame(closed)
@@ -119,8 +156,10 @@ def show_paper_trading():
         c3.metric("Avg R", f"{avg_r:.2f}")
         c4.metric("Daily P&L", f"₹{st.session_state.daily_pnl:,.2f}")
 
-        st.subheader("Trade Journal")
-        st.dataframe(df_closed.tail(20), use_container_width=True, hide_index=True)
+        st.subheader("Historical Trade Journal")
+        display_cols = ["Symbol", "Side", "Entry", "Exit", "Qty", "P&L", "R", "Result", "Entry Time", "Exit Time"]
+        available = [c for c in display_cols if c in df_closed.columns]
+        st.dataframe(df_closed[available].iloc[::-1], use_container_width=True, hide_index=True)
 
     if not still_open and not closed:
         st.info("No trades yet.")
