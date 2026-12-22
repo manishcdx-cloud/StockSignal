@@ -1,71 +1,114 @@
 import yfinance as yf
 import pandas as pd
 from datetime import datetime, timedelta
+import pytz
 
-def backtest_strategy(tickers, days=30, min_change=1.8, stop_pct=0.8, target_r=2.0, risk_pct=1.0):
+def backtest_strategy(tickers, days=30, min_change=1.5, stop_pct=1.2, target_r=2.0, risk_pct=0.5):
     """
-    Simple backtest of the current strategy on historical 5-minute data.
-    Returns summary stats and list of trades.
+    Improved backtester with better error handling and ATR-aware stops.
     """
     trades = []
     capital = 100000.0
     equity = [capital]
+    errors = []
 
     end_date = datetime.now()
-    start_date = end_date - timedelta(days=days)
+    start_date = end_date - timedelta(days=days + 5)  # buffer for weekends
 
-    for ticker in tickers[:50]:  # Limit for speed (you can increase later)
+    # Limit number of tickers for reasonable runtime
+    test_tickers = tickers[:30] if len(tickers) > 30 else tickers
+
+    for ticker in test_tickers:
         try:
             symbol = str(ticker).replace(".NS", "")
             yf_ticker = f"{symbol}.NS"
 
-            hist = yf.Ticker(yf_ticker).history(start=start_date, end=end_date, interval="5m")
-            if len(hist) < 50:
+            hist = yf.Ticker(yf_ticker).history(
+                start=start_date.strftime("%Y-%m-%d"),
+                end=end_date.strftime("%Y-%m-%d"),
+                interval="5m",
+                auto_adjust=True
+            )
+
+            if hist.empty or len(hist) < 100:
                 continue
 
-            for i in range(20, len(hist) - 10):
-                window = hist.iloc[:i+1]
-                if len(window) < 15:
+            # Convert to IST if needed
+            if hist.index.tz is None:
+                hist = hist.tz_localize("UTC").tz_convert("Asia/Kolkata")
+            else:
+                hist = hist.tz_convert("Asia/Kolkata")
+
+            # Group by date for daily sessions
+            hist["Date"] = hist.index.date
+            unique_dates = hist["Date"].unique()
+
+            for date in unique_dates[-days:]:  # last N days
+                day_data = hist[hist["Date"] == date]
+                if len(day_data) < 30:
                     continue
 
-                open_p = float(window["Open"].iloc[0])
-                ltp = float(window["Close"].iloc[-1])
-                vol = int(window["Volume"].sum())
-                avg_vol = window["Volume"].mean() * len(window)
+                for i in range(20, len(day_data) - 5):
+                    window = day_data.iloc[:i+1]
+                    ltp = float(window["Close"].iloc[-1])
+                    open_p = float(day_data["Open"].iloc[0])
 
-                if open_p <= 0:
-                    continue
+                    if open_p <= 0:
+                        continue
 
-                change_pct = ((ltp - open_p) / open_p) * 100
-                rel_vol = vol / avg_vol if avg_vol > 0 else 0
+                    change_pct = ((ltp - open_p) / open_p) * 100
+                    vol = window["Volume"].sum()
+                    avg_vol = day_data["Volume"].mean() * len(window)
+                    rel_vol = vol / avg_vol if avg_vol > 0 else 0
 
-                # VWAP
-                typical = (window["High"] + window["Low"] + window["Close"]) / 3
-                vwap = (typical * window["Volume"]).cumsum() / window["Volume"].cumsum()
-                current_vwap = vwap.iloc[-1]
-                above_vwap = ltp > current_vwap
+                    # Simple VWAP
+                    typical = (window["High"] + window["Low"] + window["Close"]) / 3
+                    vwap_series = (typical * window["Volume"]).cumsum() / window["Volume"].cumsum()
+                    vwap = float(vwap_series.iloc[-1])
+                    above_vwap = ltp > vwap
 
-                direction = "BUY" if change_pct > 0 else "SELL"
-                valid = abs(change_pct) >= min_change and rel_vol > 1.5 and vol > 50000
-                valid = valid and ((direction == "BUY" and above_vwap) or (direction == "SELL" and not above_vwap))
+                    # Basic valid setup (momentum + volume + VWAP)
+                    if abs(change_pct) < min_change or rel_vol < 1.4:
+                        continue
 
-                if valid:
+                    direction = "BUY" if change_pct > 0 and above_vwap else "SELL" if change_pct < 0 and not above_vwap else None
+                    if not direction:
+                        continue
+
                     entry = ltp
-                    risk_amount = capital * (risk_pct / 100)
-                    sl_distance = entry * (stop_pct / 100)
-                    qty = int(risk_amount / sl_distance) if sl_distance > 0 else 1
-                    qty = max(qty, 1)
 
-                    # Look ahead for exit (next 20 candles or end)
-                    future = hist.iloc[i+1:i+21]
+                    # ATR-based stop (fallback to % if ATR fails)
+                    try:
+                        high_low = window["High"] - window["Low"]
+                        high_close = (window["High"] - window["Close"].shift()).abs()
+                        low_close = (window["Low"] - window["Close"].shift()).abs()
+                        tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
+                        atr = tr.rolling(14).mean().iloc[-1]
+                        if pd.isna(atr) or atr <= 0:
+                            atr = entry * (stop_pct / 100)
+                    except:
+                        atr = entry * (stop_pct / 100)
+
+                    sl_distance = atr * 1.5  # 1.5x ATR
+                    if direction == "BUY":
+                        stop = entry - sl_distance
+                        target = entry + sl_distance * target_r
+                    else:
+                        stop = entry + sl_distance
+                        target = entry - sl_distance * target_r
+
+                    # Position size
+                    risk_amount = capital * (risk_pct / 100)
+                    qty = max(int(risk_amount / sl_distance), 1)
+
+                    # Look ahead for exit
+                    future = day_data.iloc[i+1:i+30]
                     exit_price = entry
                     result = "OPEN"
 
                     for _, row in future.iterrows():
                         price = row["Close"]
                         if direction == "BUY":
-                            stop = entry * (1 - stop_pct / 100)
-                            target = entry + (entry - stop) * target_r
                             if price >= target:
                                 exit_price = target
                                 result = "WIN"
@@ -75,8 +118,6 @@ def backtest_strategy(tickers, days=30, min_change=1.8, stop_pct=0.8, target_r=2
                                 result = "LOSS"
                                 break
                         else:
-                            stop = entry * (1 + stop_pct / 100)
-                            target = entry - (stop - entry) * target_r
                             if price <= target:
                                 exit_price = target
                                 result = "WIN"
@@ -86,18 +127,25 @@ def backtest_strategy(tickers, days=30, min_change=1.8, stop_pct=0.8, target_r=2
                                 result = "LOSS"
                                 break
 
-                    if result == "OPEN":
-                        exit_price = future["Close"].iloc[-1] if not future.empty else entry
-                        result = "WIN" if (exit_price > entry and direction == "BUY") or (exit_price < entry and direction == "SELL") else "LOSS"
+                    if result == "OPEN" and not future.empty:
+                        exit_price = future["Close"].iloc[-1]
+                        if direction == "BUY":
+                            result = "WIN" if exit_price > entry else "LOSS"
+                        else:
+                            result = "WIN" if exit_price < entry else "LOSS"
 
                     pnl = (exit_price - entry) * qty if direction == "BUY" else (entry - exit_price) * qty
                     r_multiple = pnl / (sl_distance * qty) if sl_distance > 0 else 0
 
                     trades.append({
                         "Symbol": symbol,
+                        "Date": str(date),
                         "Direction": direction,
                         "Entry": round(entry, 2),
                         "Exit": round(exit_price, 2),
+                        "Stop": round(stop, 2),
+                        "Target": round(target, 2),
+                        "Qty": qty,
                         "P&L": round(pnl, 2),
                         "R": round(r_multiple, 2),
                         "Result": result
@@ -106,17 +154,21 @@ def backtest_strategy(tickers, days=30, min_change=1.8, stop_pct=0.8, target_r=2
                     capital += pnl
                     equity.append(capital)
 
-        except Exception:
+        except Exception as e:
+            errors.append(f"{symbol}: {str(e)}")
             continue
 
     if not trades:
-        return {"error": "No trades generated"}, pd.DataFrame(), equity
+        error_msg = "No trades generated. Try increasing days or lowering min_change."
+        if errors:
+            error_msg += f" (Some data errors: {len(errors)} symbols)"
+        return {"error": error_msg}, pd.DataFrame(), equity
 
     df = pd.DataFrame(trades)
     wins = len(df[df["Result"] == "WIN"])
     total = len(df)
-    win_rate = wins / total * 100 if total > 0 else 0
-    avg_r = df["R"].mean()
+    win_rate = (wins / total * 100) if total > 0 else 0
+    avg_r = df["R"].mean() if total > 0 else 0
     total_pnl = df["P&L"].sum()
 
     summary = {
@@ -124,7 +176,8 @@ def backtest_strategy(tickers, days=30, min_change=1.8, stop_pct=0.8, target_r=2
         "Win Rate": f"{win_rate:.1f}%",
         "Average R": round(avg_r, 2),
         "Total P&L": round(total_pnl, 2),
-        "Final Equity": round(capital, 2)
+        "Final Equity": round(capital, 2),
+        "Symbols Tested": len(test_tickers)
     }
 
     return summary, df, equity
