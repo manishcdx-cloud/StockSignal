@@ -13,38 +13,78 @@ except ImportError:
     st.error("Could not load nifty500.py")
     nifty500_tickers = []
 
+IST = pytz.timezone("Asia/Kolkata")
+
 # Session state
 if "paper_positions" not in st.session_state:
     st.session_state.paper_positions = []
+
 if "closed_trades" not in st.session_state:
     st.session_state.closed_trades = []
+
 if "equity_curve" not in st.session_state:
     st.session_state.equity_curve = [100000.0]
+
 if "starting_capital" not in st.session_state:
-    st.session_state.starting_capital = 100000.0
+    st.session_state.starting_capital = 500000.0
+
 if "daily_pnl" not in st.session_state:
     st.session_state.daily_pnl = 0.0
+
 if "trading_disabled" not in st.session_state:
     st.session_state.trading_disabled = False
 
-if not st.session_state.paper_positions and not st.session_state.closed_trades:
+if "paper_trading_date" not in st.session_state:
+    st.session_state.paper_trading_date = None
+
+if (
+    not st.session_state.paper_positions
+    and not st.session_state.closed_trades
+):
     positions, closed, daily_pnl = load_paper_data()
     st.session_state.paper_positions = positions
     st.session_state.closed_trades = closed
     st.session_state.daily_pnl = daily_pnl
 
-st.set_page_config(page_title="StockSignal", page_icon="StockSignal", layout="wide")
+st.set_page_config(
+    page_title="StockSignal",
+    page_icon="📈",
+    layout="wide",
+)
 st.title("StockSignal")
-st.caption("High Probability Intra-day Stock Scanner | Nifty 500")
+st.caption("Intraday Stock Scanner | NSE 500")
 
 def is_market_open():
-    ist = pytz.timezone("Asia/Kolkata")
-    now = datetime.now(ist)
+    now = datetime.now(IST)
+
     if now.weekday() >= 5:
         return False
-    market_open = now.replace(hour=9, minute=15, second=0, microsecond=0)
-    market_close = now.replace(hour=15, minute=30, second=0, microsecond=0)
+
+    market_open = now.replace(
+        hour=9,
+        minute=15,
+        second=0,
+        microsecond=0,
+    )
+    market_close = now.replace(
+        hour=15,
+        minute=30,
+        second=0,
+        microsecond=0,
+    )
+
     return market_open <= now <= market_close
+
+
+def calculate_shares(entry, stop_price, capital, risk_per_trade):
+    risk_per_share = abs(entry - stop_price)
+
+    if risk_per_share <= 0:
+        return 0
+
+    risk_amount = capital * (risk_per_trade / 100)
+    return max(int(risk_amount / risk_per_share), 0)
+
 
 # Controls
 st.subheader("Trading Guru Scanner")
@@ -63,294 +103,541 @@ strategy = st.selectbox(
         "EMA Crossover (20/50)",
         "Supertrend",
         "MACD Crossover",
-        "Volume Breakout"
-    ]
+        "Volume Breakout",
+    ],
 )
 
-# Updated risk parameters
 min_change = 1.5
 risk_per_trade = 0.5
+max_portfolio_risk_pct = 1.0
+max_open_positions = 6
 
 capital = st.number_input(
     "Capital (₹)",
     min_value=50000,
     max_value=10000000,
-    value=500000,
-    step=50000
+    value=int(st.session_state.starting_capital),
+    step=50000,
 )
 
+st.session_state.starting_capital = float(capital)
+
 st.markdown("""
-**Risk Settings**  
-- Min % Change: **1.5%**  
-- Risk per Trade: **0.5%** of capital  
-- Stop Loss: **ATR + Structure** (Best Method)
+**Risk Settings**
+- Minimum change: **1.5%**
+- Risk per trade: **0.5%** of capital
+- Maximum portfolio open risk: **1%**
+- Maximum open paper positions: **6**
+- Stop loss: **ATR + Structure**
 """)
 
-auto_paper = st.checkbox("Auto Paper Trade Top 6 on Scan", value=True)
-st.caption(f"Universe: {len(nifty500_tickers)} stocks | Strategy: {strategy} | Daily Loss Limit: 2%")
+auto_paper = st.checkbox(
+    "Auto Paper Trade Top 6 on Scan",
+    value=True,
+)
 
-run_scan = st.button("Run Guru Scan", type="primary")
+st.caption(
+    f"Universe: {len(nifty500_tickers)} stocks "
+    f"| Strategy: {strategy} "
+    f"| Daily loss limit: 2%"
+)
 
-if run_scan and not st.session_state.trading_disabled:
-    if nifty500_tickers:
+run_scan = st.button(
+    "Run Guru Scan",
+    type="primary",
+)
+
+if run_scan:
+    if st.session_state.trading_disabled:
+        st.warning(
+            "Trading disabled for today due to the daily loss limit."
+        )
+    elif not nifty500_tickers:
+        st.error("No stock universe loaded.")
+    elif not is_market_open():
+        st.warning(
+            "The NSE market is outside its regular trading session "
+            "(09:15–15:30 IST)."
+        )
+    else:
         with st.spinner("Scanning..."):
-            df = scan_stocks(nifty500_tickers, strategy=strategy, min_change=min_change)
-            if not df.empty:
-                st.success(f"Found {len(df)} high-probability setups")
+            df = scan_stocks(
+                nifty500_tickers,
+                strategy=strategy,
+                min_change=min_change,
+            )
 
-                def calc_shares(row):
-                    try:
-                        risk_amount = capital * (risk_per_trade / 100)
-                        risk_per_share = abs(row["Entry"] - row["Stop Loss"])
-                        if risk_per_share <= 0:
-                            return 0
-                        shares = int(risk_amount / risk_per_share)
-                        return max(shares, 0)
-                    except Exception:
-                        return 0
+        if df.empty:
+            st.info("No stocks matched the filters.")
+        else:
+            st.success(f"Found {len(df)} setups")
 
-                df["Shares"] = df.apply(calc_shares, axis=1)
+            df["Shares"] = df.apply(
+                lambda row: calculate_shares(
+                    entry=float(row["Entry"]),
+                    stop_price=float(row["Stop Loss"]),
+                    capital=float(capital),
+                    risk_per_trade=risk_per_trade,
+                ),
+                axis=1,
+            )
 
-                display_cols = [
-                    "Symbol", "Direction", "Entry", "Stop Loss", "Target", "Shares",
-                    "Change %", "Rel Volume", "Signal", "Score"
+            df = df[df["Shares"] > 0].copy()
+
+            if df.empty:
+                st.warning(
+                    "Setups were found, but none had valid "
+                    "position sizing."
+                )
+            else:
+                display_columns = [
+                    "Symbol",
+                    "Direction",
+                    "Entry",
+                    "Stop Loss",
+                    "Target",
+                    "Shares",
+                    "Change %",
+                    "Rel Volume",
+                    "VWAP",
+                    "ATR",
+                    "Risk Per Share",
+                    "Signal",
+                    "Score",
+                    "Data Time",
                 ]
-                available_cols = [c for c in display_cols if c in df.columns]
-                st.dataframe(df[available_cols], use_container_width=True, hide_index=True)
+                available_columns = [
+                    column
+                    for column in display_columns
+                    if column in df.columns
+                ]
 
-                # ==================== Full Day Chart (BB + 20 EMA + RSI + MACD) ====================
+                st.dataframe(
+                    df[available_columns],
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
                 st.subheader("Full Day Candlestick Chart")
 
                 selected_symbol = st.selectbox(
                     "Select a stock to view full day chart",
                     options=df["Symbol"].tolist(),
-                    index=0
+                    index=0,
                 )
 
                 if selected_symbol:
-                    with st.spinner(f"Loading full day chart for {selected_symbol}..."):
+                    with st.spinner(
+                        f"Loading chart for {selected_symbol}..."
+                    ):
                         try:
-                            ticker = yf.Ticker(f"{selected_symbol}.NS")
-                            hist = ticker.history(period="2d", interval="5m")
+                            ticker = yf.Ticker(
+                                f"{selected_symbol}.NS"
+                            )
+                            history = ticker.history(
+                                period="2d",
+                                interval="5m",
+                            )
 
-                            if not hist.empty:
-                                ist = pytz.timezone("Asia/Kolkata")
-                                hist = hist.tz_convert(ist) if hist.index.tz else hist.tz_localize("UTC").tz_convert(ist)
-                                today = datetime.now(ist).date()
+                            if history.empty:
+                                st.warning(
+                                    "Could not fetch chart data."
+                                )
+                            else:
+                                if history.index.tz is None:
+                                    history = history.tz_localize(
+                                        "UTC"
+                                    ).tz_convert(IST)
+                                else:
+                                    history = history.tz_convert(IST)
 
-                                hist_today = hist[hist.index.date == today]
-                                if len(hist_today) == 0:
-                                    hist_today = hist.tail(75)
+                                today = datetime.now(IST).date()
+                                history_today = history[
+                                    history.index.date == today
+                                ]
 
-                                if len(hist_today) > 0:
-                                    hist_today = hist_today.copy()
+                                if history_today.empty:
+                                    history_today = history.tail(75)
 
-                                    # 20 EMA
-                                    hist_today["EMA20"] = hist_today["Close"].ewm(span=20, adjust=False).mean()
+                                if not history_today.empty:
+                                    history_today = history_today.copy()
 
-                                    # Bollinger Bands (20, 2)
-                                    hist_today["BB_Mid"] = hist_today["Close"].rolling(window=20).mean()
-                                    hist_today["BB_Std"] = hist_today["Close"].rolling(window=20).std()
-                                    hist_today["BB_Upper"] = hist_today["BB_Mid"] + (2 * hist_today["BB_Std"])
-                                    hist_today["BB_Lower"] = hist_today["BB_Mid"] - (2 * hist_today["BB_Std"])
+                                    history_today["EMA20"] = (
+                                        history_today["Close"]
+                                        .ewm(span=20, adjust=False)
+                                        .mean()
+                                    )
 
-                                    # RSI (14)
-                                    delta = hist_today["Close"].diff()
-                                    gain = delta.where(delta > 0, 0).rolling(window=14).mean()
-                                    loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
+                                    history_today["BB_Mid"] = (
+                                        history_today["Close"]
+                                        .rolling(20)
+                                        .mean()
+                                    )
+                                    history_today["BB_Std"] = (
+                                        history_today["Close"]
+                                        .rolling(20)
+                                        .std()
+                                    )
+                                    history_today["BB_Upper"] = (
+                                        history_today["BB_Mid"]
+                                        + 2
+                                        * history_today["BB_Std"]
+                                    )
+                                    history_today["BB_Lower"] = (
+                                        history_today["BB_Mid"]
+                                        - 2
+                                        * history_today["BB_Std"]
+                                    )
+
+                                    delta = history_today[
+                                        "Close"
+                                    ].diff()
+                                    gain = delta.where(
+                                        delta > 0,
+                                        0,
+                                    ).rolling(14).mean()
+                                    loss = (
+                                        -delta.where(delta < 0, 0)
+                                    ).rolling(14).mean()
                                     rs = gain / loss
-                                    hist_today["RSI"] = 100 - (100 / (1 + rs))
+                                    history_today["RSI"] = (
+                                        100
+                                        - 100 / (1 + rs)
+                                    )
 
-                                    # MACD (12, 26, 9)
-                                    exp1 = hist_today["Close"].ewm(span=12, adjust=False).mean()
-                                    exp2 = hist_today["Close"].ewm(span=26, adjust=False).mean()
-                                    hist_today["MACD"] = exp1 - exp2
-                                    hist_today["MACD_Signal"] = hist_today["MACD"].ewm(span=9, adjust=False).mean()
-                                    hist_today["MACD_Hist"] = hist_today["MACD"] - hist_today["MACD_Signal"]
+                                    exp1 = history_today[
+                                        "Close"
+                                    ].ewm(span=12, adjust=False).mean()
+                                    exp2 = history_today[
+                                        "Close"
+                                    ].ewm(span=26, adjust=False).mean()
+                                    history_today["MACD"] = exp1 - exp2
+                                    history_today["MACD_Signal"] = (
+                                        history_today["MACD"]
+                                        .ewm(span=9, adjust=False)
+                                        .mean()
+                                    )
+                                    history_today["MACD_Hist"] = (
+                                        history_today["MACD"]
+                                        - history_today["MACD_Signal"]
+                                    )
 
                                     import plotly.graph_objects as go
-                                    from plotly.subplots import make_subplots
+                                    from plotly.subplots import (
+                                        make_subplots,
+                                    )
 
-                                    fig = make_subplots(
-                                        rows=3, cols=1,
+                                    figure = make_subplots(
+                                        rows=3,
+                                        cols=1,
                                         shared_xaxes=True,
                                         vertical_spacing=0.04,
                                         row_heights=[0.55, 0.2, 0.25],
-                                        subplot_titles=(
-                                            f"{selected_symbol} - Price + BB + 20 EMA",
+                                        subplot_titles=[
+                                            f"{selected_symbol} - Price",
                                             "RSI (14)",
-                                            "MACD (12,26,9)"
-                                        )
+                                            "MACD (12,26,9)",
+                                        ],
                                     )
 
-                                    # Candlestick
-                                    fig.add_trace(go.Candlestick(
-                                        x=hist_today.index,
-                                        open=hist_today["Open"],
-                                        high=hist_today["High"],
-                                        low=hist_today["Low"],
-                                        close=hist_today["Close"],
-                                        increasing_line_color="#26a69a",
-                                        decreasing_line_color="#ef5350",
-                                        name="Price"
-                                    ), row=1, col=1)
+                                    figure.add_trace(
+                                        go.Candlestick(
+                                            x=history_today.index,
+                                            open=history_today["Open"],
+                                            high=history_today["High"],
+                                            low=history_today["Low"],
+                                            close=history_today["Close"],
+                                            increasing_line_color="#26a69a",
+                                            decreasing_line_color="#ef5350",
+                                            name="Price",
+                                        ),
+                                        row=1,
+                                        col=1,
+                                    )
 
-                                    # Bollinger Bands
-                                    fig.add_trace(go.Scatter(
-                                        x=hist_today.index,
-                                        y=hist_today["BB_Upper"],
-                                        mode="lines",
-                                        line=dict(color="rgba(33,150,243,0.6)", width=1),
-                                        name="BB Upper",
-                                        showlegend=False
-                                    ), row=1, col=1)
+                                    figure.add_trace(
+                                        go.Scatter(
+                                            x=history_today.index,
+                                            y=history_today["BB_Upper"],
+                                            mode="lines",
+                                            line={
+                                                "color": "rgba(33,150,243,0.6)",
+                                                "width": 1,
+                                            },
+                                            name="BB Upper",
+                                        ),
+                                        row=1,
+                                        col=1,
+                                    )
 
-                                    fig.add_trace(go.Scatter(
-                                        x=hist_today.index,
-                                        y=hist_today["BB_Lower"],
-                                        mode="lines",
-                                        line=dict(color="rgba(33,150,243,0.6)", width=1),
-                                        fill="tonexty",
-                                        fillcolor="rgba(33,150,243,0.08)",
-                                        name="BB Lower",
-                                        showlegend=False
-                                    ), row=1, col=1)
+                                    figure.add_trace(
+                                        go.Scatter(
+                                            x=history_today.index,
+                                            y=history_today["BB_Lower"],
+                                            mode="lines",
+                                            line={
+                                                "color": "rgba(33,150,243,0.6)",
+                                                "width": 1,
+                                            },
+                                            name="BB Lower",
+                                        ),
+                                        row=1,
+                                        col=1,
+                                    )
 
-                                    fig.add_trace(go.Scatter(
-                                        x=hist_today.index,
-                                        y=hist_today["BB_Mid"],
-                                        mode="lines",
-                                        line=dict(color="rgba(33,150,243,0.9)", width=1, dash="dot"),
-                                        name="BB Mid"
-                                    ), row=1, col=1)
+                                    figure.add_trace(
+                                        go.Scatter(
+                                            x=history_today.index,
+                                            y=history_today["EMA20"],
+                                            mode="lines",
+                                            line={
+                                                "color": "#ff9800",
+                                                "width": 2,
+                                            },
+                                            name="EMA 20",
+                                        ),
+                                        row=1,
+                                        col=1,
+                                    )
 
-                                    # 20 EMA
-                                    fig.add_trace(go.Scatter(
-                                        x=hist_today.index,
-                                        y=hist_today["EMA20"],
-                                        mode="lines",
-                                        line=dict(color="#ff9800", width=2),
-                                        name="20 EMA"
-                                    ), row=1, col=1)
+                                    selected_row = df[
+                                        df["Symbol"] == selected_symbol
+                                    ].iloc[0]
 
-                                    # Last candle highlight
-                                    last = hist_today.iloc[-1]
-                                    fig.add_trace(go.Scatter(
-                                        x=[hist_today.index[-1]],
-                                        y=[last["Close"]],
-                                        mode="markers",
-                                        marker=dict(size=14, color="orange", symbol="diamond"),
-                                        name="Last Candle"
-                                    ), row=1, col=1)
+                                    figure.add_hline(
+                                        y=selected_row["Entry"],
+                                        line_dash="dot",
+                                        line_color="blue",
+                                        annotation_text="Entry",
+                                        row=1,
+                                        col=1,
+                                    )
+                                    figure.add_hline(
+                                        y=selected_row["Stop Loss"],
+                                        line_dash="dash",
+                                        line_color="red",
+                                        annotation_text="Stop",
+                                        row=1,
+                                        col=1,
+                                    )
+                                    figure.add_hline(
+                                        y=selected_row["Target"],
+                                        line_dash="dash",
+                                        line_color="green",
+                                        annotation_text="Target",
+                                        row=1,
+                                        col=1,
+                                    )
 
-                                    # Entry / Stop / Target lines
-                                    row = df[df["Symbol"] == selected_symbol].iloc[0]
-                                    fig.add_hline(y=row["Entry"], line_dash="dot", line_color="blue", annotation_text="Entry", row=1, col=1)
-                                    fig.add_hline(y=row["Stop Loss"], line_dash="dash", line_color="red", annotation_text="Stop", row=1, col=1)
-                                    fig.add_hline(y=row["Target"], line_dash="dash", line_color="green", annotation_text="Target", row=1, col=1)
+                                    figure.add_trace(
+                                        go.Scatter(
+                                            x=history_today.index,
+                                            y=history_today["RSI"],
+                                            mode="lines",
+                                            line={
+                                                "color": "#9c27b0",
+                                                "width": 2,
+                                            },
+                                            name="RSI",
+                                        ),
+                                        row=2,
+                                        col=1,
+                                    )
 
-                                    # RSI
-                                    fig.add_trace(go.Scatter(
-                                        x=hist_today.index,
-                                        y=hist_today["RSI"],
-                                        mode="lines",
-                                        line=dict(color="#9c27b0", width=2),
-                                        name="RSI"
-                                    ), row=2, col=1)
-                                    fig.add_hline(y=70, line_dash="dash", line_color="red", row=2, col=1)
-                                    fig.add_hline(y=30, line_dash="dash", line_color="green", row=2, col=1)
-                                    fig.add_hline(y=50, line_dash="dot", line_color="gray", row=2, col=1)
+                                    figure.add_hline(
+                                        y=70,
+                                        line_dash="dash",
+                                        line_color="red",
+                                        row=2,
+                                        col=1,
+                                    )
+                                    figure.add_hline(
+                                        y=30,
+                                        line_dash="dash",
+                                        line_color="green",
+                                        row=2,
+                                        col=1,
+                                    )
 
-                                    # MACD
-                                    fig.add_trace(go.Scatter(
-                                        x=hist_today.index,
-                                        y=hist_today["MACD"],
-                                        mode="lines",
-                                        line=dict(color="#2196f3", width=2),
-                                        name="MACD"
-                                    ), row=3, col=1)
-                                    fig.add_trace(go.Scatter(
-                                        x=hist_today.index,
-                                        y=hist_today["MACD_Signal"],
-                                        mode="lines",
-                                        line=dict(color="#ff5722", width=1.5),
-                                        name="Signal"
-                                    ), row=3, col=1)
+                                    figure.add_trace(
+                                        go.Scatter(
+                                            x=history_today.index,
+                                            y=history_today["MACD"],
+                                            mode="lines",
+                                            line={
+                                                "color": "#2196f3",
+                                                "width": 2,
+                                            },
+                                            name="MACD",
+                                        ),
+                                        row=3,
+                                        col=1,
+                                    )
+                                    figure.add_trace(
+                                        go.Scatter(
+                                            x=history_today.index,
+                                            y=history_today["MACD_Signal"],
+                                            mode="lines",
+                                            line={
+                                                "color": "#ff5722",
+                                                "width": 1.5,
+                                            },
+                                            name="Signal",
+                                        ),
+                                        row=3,
+                                        col=1,
+                                    )
 
-                                    colors = ["#26a69a" if val >= 0 else "#ef5350" for val in hist_today["MACD_Hist"]]
-                                    fig.add_trace(go.Bar(
-                                        x=hist_today.index,
-                                        y=hist_today["MACD_Hist"],
-                                        marker_color=colors,
-                                        name="Histogram",
-                                        opacity=0.6
-                                    ), row=3, col=1)
+                                    histogram_colors = [
+                                        "#26a69a"
+                                        if value >= 0
+                                        else "#ef5350"
+                                        for value in history_today[
+                                            "MACD_Hist"
+                                        ]
+                                    ]
 
-                                    fig.update_layout(
+                                    figure.add_trace(
+                                        go.Bar(
+                                            x=history_today.index,
+                                            y=history_today["MACD_Hist"],
+                                            marker_color=histogram_colors,
+                                            name="Histogram",
+                                            opacity=0.6,
+                                        ),
+                                        row=3,
+                                        col=1,
+                                    )
+
+                                    figure.update_layout(
                                         height=950,
                                         template="plotly_white",
                                         xaxis_rangeslider_visible=False,
-                                        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-                                        showlegend=True
+                                        legend={
+                                            "orientation": "h",
+                                            "yanchor": "bottom",
+                                            "y": 1.02,
+                                            "xanchor": "right",
+                                            "x": 1,
+                                        },
+                                        showlegend=True,
+                                    )
+                                    figure.update_yaxes(
+                                        title_text="Price",
+                                        row=1,
+                                        col=1,
+                                    )
+                                    figure.update_yaxes(
+                                        title_text="RSI",
+                                        range=[0, 100],
+                                        row=2,
+                                        col=1,
+                                    )
+                                    figure.update_yaxes(
+                                        title_text="MACD",
+                                        row=3,
+                                        col=1,
+                                    )
+                                    figure.update_xaxes(
+                                        tickformat="%H:%M",
+                                        row=3,
+                                        col=1,
                                     )
 
-                                    fig.update_yaxes(title_text="Price", row=1, col=1)
-                                    fig.update_yaxes(title_text="RSI", range=[0, 100], row=2, col=1)
-                                    fig.update_yaxes(title_text="MACD", row=3, col=1)
-                                    fig.update_xaxes(tickformat="%H:%M", row=3, col=1)
-
-                                    st.plotly_chart(fig, use_container_width=True)
-                                else:
-                                    st.warning("No candle data available for today.")
-                            else:
-                                st.warning("Could not fetch data for this symbol.")
-                        except Exception as e:
-                            st.error(f"Chart error: {e}")
+                                    st.plotly_chart(
+                                        figure,
+                                        use_container_width=True,
+                                    )
+                        except Exception as error:
+                            st.error(f"Chart error: {error}")
 
                 if auto_paper:
-                    existing_symbols = {p["Symbol"] for p in st.session_state.paper_positions}
+                    existing_symbols = {
+                        position["Symbol"]
+                        for position in
+                        st.session_state.paper_positions
+                    }
+
+                    current_open_risk = 0.0
+                    portfolio_risk_limit = (
+                        capital * max_portfolio_risk_pct / 100
+                    )
+
+                    available_slots = (
+                        max_open_positions
+                        - len(st.session_state.paper_positions)
+                    )
                     added = 0
 
                     for _, row in df.head(6).iterrows():
+                        if added >= available_slots:
+                            break
+
                         symbol = row["Symbol"]
+
                         if symbol in existing_symbols:
                             continue
 
-                        qty = int(row["Shares"]) if row["Shares"] > 0 else 1
+                        entry = float(row["Entry"])
+                        stop = float(row["Stop Loss"])
+                        shares = int(row["Shares"])
+
+                        trade_risk = (
+                            abs(entry - stop) * shares
+                        )
+
+                        if (
+                            current_open_risk + trade_risk
+                            > portfolio_risk_limit
+                        ):
+                            continue
 
                         st.session_state.paper_positions.append({
                             "Symbol": symbol,
                             "Side": row["Direction"],
-                            "Entry Price": row["Entry"],
-                            "Stop Price": row["Stop Loss"],
-                            "Target Price": row["Target"],
-                            "Qty": qty,
+                            "Entry Price": entry,
+                            "Stop Price": stop,
+                            "Target Price": float(row["Target"]),
+                            "Qty": shares,
                             "Target R": 2.0,
                             "Status": "OPEN",
-                            "Entry Time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                            "Stop Method": "ATR+Structure"
+                            "Entry Time": datetime.now(
+                                IST
+                            ).strftime("%Y-%m-%d %H:%M:%S"),
+                            "Stop Method": "ATR+Structure",
+                            "Strategy": strategy,
                         })
+
+                        existing_symbols.add(symbol)
+                        current_open_risk += trade_risk
                         added += 1
 
                     save_paper_data(
                         st.session_state.paper_positions,
                         st.session_state.closed_trades,
-                        st.session_state.daily_pnl
+                        st.session_state.daily_pnl,
                     )
 
                     if added:
-                        st.success(f"{added} new paper trades added")
+                        st.success(
+                            f"{added} new paper trade"
+                            f"{'' if added == 1 else 's'} added"
+                        )
                     else:
-                        st.info("No new trades added (already holding these or none selected)")
-            else:
-                st.info("No stocks matched the filters.")
-elif st.session_state.trading_disabled:
-    st.warning("Trading disabled for today due to daily loss limit.")
+                        st.info(
+                            "No new trades added "
+                            "(no slots or already holding selected stocks)"
+                        )
 
 st.divider()
+
 if st.button("Clear All Open Paper Trades"):
     st.session_state.paper_positions = []
-    save_paper_data([], st.session_state.closed_trades, st.session_state.daily_pnl)
+    save_paper_data(
+        [],
+        st.session_state.closed_trades,
+        st.session_state.daily_pnl,
+    )
     st.success("All open paper trades cleared.")
     st.rerun()
 
@@ -359,34 +646,68 @@ show_paper_trading()
 st.divider()
 st.subheader("Backtesting Engine")
 
-bt_days = st.slider("Backtest Period (Days)", 10, 60, 20)
+bt_days = st.slider(
+    "Backtest Period (Days)",
+    10,
+    60,
+    20,
+)
+
 if st.button("Run Backtest"):
-    with st.spinner("Running backtest (this may take 1–3 minutes)..."):
+    with st.spinner(
+        "Running backtest (this may take 1–3 minutes)..."
+    ):
         try:
             from backtester import backtest_strategy
+
             summary, trades_df, equity = backtest_strategy(
                 nifty500_tickers,
                 days=bt_days,
                 min_change=min_change,
                 stop_pct=1.2,
                 target_r=2.0,
-                risk_pct=risk_per_trade
+                risk_pct=risk_per_trade,
             )
 
             if "error" in summary:
                 st.error(summary["error"])
             else:
                 st.success("Backtest Complete")
+
                 col1, col2, col3, col4 = st.columns(4)
-                col1.metric("Total Trades", summary["Total Trades"])
-                col2.metric("Win Rate", summary["Win Rate"])
-                col3.metric("Avg R", summary["Average R"])
-                col4.metric("Total P&L", f"₹{summary['Total P&L']:,.0f}")
+                col1.metric(
+                    "Total Trades",
+                    summary["Total Trades"],
+                )
+                col2.metric(
+                    "Win Rate",
+                    summary["Win Rate"],
+                )
+                col3.metric(
+                    "Average R",
+                    summary["Average R"],
+                )
+                col4.metric(
+                    "Total P&L",
+                    f"₹{summary['Total P&L']:,.0f}",
+                )
+
+                if "Expectancy" in summary:
+                    st.metric(
+                        "Expectancy",
+                        f"₹{summary['Expectancy']:,.2f}",
+                    )
 
                 st.subheader("Equity Curve")
-                st.line_chart(pd.DataFrame({"Equity": equity}))
+                st.line_chart(
+                    pd.DataFrame({"Equity": equity})
+                )
 
                 st.subheader("Recent Trades")
-                st.dataframe(trades_df.tail(40), use_container_width=True, hide_index=True)
-        except Exception as e:
-            st.error(f"Backtest failed: {e}")
+                st.dataframe(
+                    trades_df.tail(40),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+        except Exception as error:
+            st.error(f"Backtest failed: {error}")
