@@ -77,7 +77,32 @@ if run_scan and not st.session_state.trading_disabled:
             df = scan_stocks(nifty500_tickers, strategy=strategy, min_change=min_change)
             if not df.empty:
                 st.success(f"Found {len(df)} high-probability setups")
-                display_cols = ["Symbol", "LTP", "Change %", "Rel Volume", "VWAP", "Signal", "Direction"]
+
+                # Add Entry, Stop Loss, and Target columns
+                def calc_levels(row):
+                    entry = row["LTP"]
+                    side = row.get("Direction", "BUY")
+                    if side == "BUY":
+                        stop = entry * (1 - stop_loss_pct / 100)
+                        risk = entry - stop
+                        target = entry + risk * 2.0
+                    else:
+                        stop = entry * (1 + stop_loss_pct / 100)
+                        risk = stop - entry
+                        target = entry - risk * 2.0
+                    return pd.Series({
+                        "Entry": round(entry, 2),
+                        "Stop Loss": round(stop, 2),
+                        "Target": round(target, 2)
+                    })
+
+                levels = df.apply(calc_levels, axis=1)
+                df = pd.concat([df, levels], axis=1)
+
+                display_cols = [
+                    "Symbol", "Entry", "Stop Loss", "Target",
+                    "Change %", "Rel Volume", "VWAP", "Signal", "Direction"
+                ]
                 available_cols = [c for c in display_cols if c in df.columns]
                 st.dataframe(df[available_cols], use_container_width=True, hide_index=True)
 
@@ -91,7 +116,7 @@ if run_scan and not st.session_state.trading_disabled:
                     for _, row in df.head(6).iterrows():
                         symbol = row["Symbol"]
                         if symbol in existing_symbols:
-                            continue  # keep existing position, don't duplicate
+                            continue
 
                         entry = row["LTP"]
                         sl_distance = entry * (stop_loss_pct / 100.0)
@@ -125,7 +150,7 @@ if st.button("Clear All Open Paper Trades"):
     st.success("All open paper trades cleared.")
     st.rerun()
 
-# Paper Trading (positions are retained across scans)
+# Paper Trading
 show_paper_trading()
 
 # Backtesting Engine
