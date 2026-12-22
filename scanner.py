@@ -65,7 +65,6 @@ def get_structure_stop(hist, direction, lookback=12):
         return float(recent["High"].max())
 
 def calculate_best_stop(hist, entry, direction, atr_multiplier=1.6, structure_lookback=12):
-    """Best hybrid ATR + Structure stop loss"""
     if hist is None or len(hist) < 20:
         buffer = entry * 0.012
         return round(entry - buffer if direction == "BUY" else entry + buffer, 2)
@@ -83,8 +82,8 @@ def calculate_best_stop(hist, entry, direction, atr_multiplier=1.6, structure_lo
             stop = min(atr_stop, structure_buffered)
         else:
             stop = atr_stop
-        min_allowed = entry * 0.992   # min \~0.8%
-        max_allowed = entry * 0.975   # max \~2.5%
+        min_allowed = entry * 0.992
+        max_allowed = entry * 0.975
         stop = max(min(stop, min_allowed), max_allowed)
     else:
         atr_stop = entry + (atr * atr_multiplier)
@@ -220,50 +219,4 @@ def scan_stocks(tickers, strategy="Trade Guru Confluence", min_change=1.5, stop_
 
                 if score >= 8:
                     direction = proposed_dir
-                    signal = " + ".join(reasons)
-
-            elif strategy == "Supertrend":
-                signal, direction = strategy_supertrend(today_hist)
-                if signal and (not higher_timeframe_bias(today_hist, direction) or rel_vol < 1.4):
-                    signal = None
-
-            elif strategy == "MACD Crossover":
-                signal, direction = strategy_macd(full_hist)
-                if signal and (not higher_timeframe_bias(today_hist, direction) or rel_vol < 1.4):
-                    signal = None
-
-            elif strategy == "Volume Breakout":
-                if rel_vol > 2.2 and abs(change_pct) >= min_change:
-                    direction = "BUY" if change_pct > 0 else "SELL"
-                    if ((direction == "BUY" and above_vwap) or (direction == "SELL" and not above_vwap)) and higher_timeframe_bias(today_hist, direction):
-                        signal = "Volume Breakout"
-
-            elif strategy == "ORB 15min":
-                or_high, or_low = get_opening_range(today_hist, 15)
-                if or_high and ltp > or_high and above_vwap and rel_vol > 1.6 and higher_timeframe_bias(today_hist, "BUY"):
-                    signal, direction = "ORB 15 Long", "BUY"
-                elif or_low and ltp < or_low and not above_vwap and rel_vol > 1.6 and higher_timeframe_bias(today_hist, "SELL"):
-                    signal, direction = "ORB 15 Short", "SELL"
-
-            elif strategy == "Momentum + VWAP":
-                if abs(change_pct) >= min_change and rel_vol > 1.7:
-                    direction = "BUY" if change_pct > 0 else "SELL"
-                    if ((direction == "BUY" and above_vwap) or (direction == "SELL" and not above_vwap)) and higher_timeframe_bias(today_hist, direction):
-                        signal = "Momentum + HTF"
-
-            if signal and direction:
-                stop_price = calculate_best_stop(
-                    today_hist,
-                    entry=ltp,
-                    direction=direction,
-                    atr_multiplier=1.6,
-                    structure_lookback=12
-                )
-                target_price = calculate_target(ltp, stop_price, direction, target_r=2.0)
-
-                if target_price is None:
-                    continue
-
-                candidates.append({
-                    "Symbol": symbol,
-                    "LTP": round(ltp, 2
+                    signal = "
