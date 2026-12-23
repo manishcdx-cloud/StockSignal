@@ -15,6 +15,8 @@ except ImportError:
     nifty500_tickers = []
 
 IST = pytz.timezone("Asia/Kolkata")
+MAX_BACKTEST_CANDIDATES = 30
+MIN_BACKTEST_TRADES = 3
 
 # Session state
 if "paper_positions" not in st.session_state:
@@ -54,6 +56,7 @@ st.set_page_config(
 )
 st.title("StockSignal")
 st.caption("Intraday Stock Scanner | NSE 500")
+
 
 def is_market_open():
     now = datetime.now(IST)
@@ -143,8 +146,15 @@ st.caption(
     f"| Daily loss limit: 2%"
 )
 
+bt_days = st.slider(
+    "Backtest Period (Days)",
+    10,
+    60,
+    20,
+)
+
 run_scan = st.button(
-    "Run Guru Scan",
+    "Run Scan + Backtest",
     type="primary",
 )
 
@@ -161,36 +171,140 @@ if run_scan:
             "(09:15–15:30 IST)."
         )
     else:
-        with st.spinner("Scanning..."):
-            df = scan_stocks(
+        with st.spinner("Scanning the stock universe..."):
+            scanned_df = scan_stocks(
                 nifty500_tickers,
                 strategy=strategy,
                 min_change=min_change,
             )
 
-        if df.empty:
-            st.info("No stocks matched the filters.")
+        if scanned_df.empty:
+            df = pd.DataFrame()
+            st.info("No stocks matched the live scan filters.")
         else:
-            st.success(f"Found {len(df)} setups")
-
-            df["Shares"] = df.apply(
-                lambda row: calculate_shares(
-                    entry=float(row["Entry"]),
-                    stop_price=float(row["Stop Loss"]),
-                    capital=float(capital),
-                    risk_per_trade=risk_per_trade,
-                ),
-                axis=1,
+            candidate_symbols = (
+                scanned_df["Symbol"].head(MAX_BACKTEST_CANDIDATES).tolist()
             )
+            if len(scanned_df) > len(candidate_symbols):
+                st.caption(
+                    f"Backtesting the top {MAX_BACKTEST_CANDIDATES} "
+                    "live scan matches; "
+                    "unbacktested symbols are excluded from results."
+                )
 
-            df = df[df["Shares"] > 0].copy()
+            with st.spinner(
+                f"Backtesting {len(candidate_symbols)} scan matches "
+                f"over {bt_days} sessions..."
+            ):
+                from backtester import backtest_strategy
 
-            if df.empty:
+                backtest_summary, backtest_trades, _ = backtest_strategy(
+                    candidate_symbols,
+                    days=bt_days,
+                    min_change=min_change,
+                    stop_pct=1.2,
+                    target_r=2.0,
+                    risk_pct=risk_per_trade,
+                    strategy=strategy,
+                )
+
+            if "error" in backtest_summary:
+                df = pd.DataFrame()
                 st.warning(
-                    "Setups were found, but none had valid "
-                    "position sizing."
+                    "No setups are shown because the candidate backtest "
+                    f"could not validate them: {backtest_summary['error']}"
+                )
+            elif backtest_trades.empty:
+                df = pd.DataFrame()
+                st.info(
+                    "The backtest generated no completed trades for the "
+                    "live scan matches, so no setups are shown."
                 )
             else:
+                st.subheader("Candidate Backtest Results")
+                backtest_columns = st.columns(3)
+                backtest_columns[0].metric(
+                    "Completed Trades",
+                    backtest_summary["Total Trades"],
+                )
+                backtest_columns[1].metric(
+                    "Win Rate",
+                    backtest_summary["Win Rate"],
+                )
+                backtest_columns[2].metric(
+                    "Expectancy",
+                    f"₹{backtest_summary['Expectancy']:,.2f}",
+                )
+
+                backtest_metrics = (
+                    backtest_trades.groupby("Symbol")
+                    .agg(
+                        Backtest_Trades=("Result", "size"),
+                        Backtest_Win_Rate=(
+                            "Result",
+                            lambda outcomes: (outcomes == "WIN").mean() * 100,
+                        ),
+                        Backtest_Expectancy=("P&L", "mean"),
+                    )
+                    .reset_index()
+                )
+                df = scanned_df.merge(
+                    backtest_metrics,
+                    on="Symbol",
+                    how="inner",
+                )
+                df = df[
+                    (df["Backtest_Trades"] >= MIN_BACKTEST_TRADES)
+                    & (df["Backtest_Expectancy"] > 0)
+                ].copy()
+                df.rename(
+                    columns={
+                        "Backtest_Trades": "Backtest Trades",
+                        "Backtest_Win_Rate": "Backtest Win Rate %",
+                        "Backtest_Expectancy": "Backtest Expectancy",
+                    },
+                    inplace=True,
+                )
+                df.sort_values(
+                    by=["Backtest Expectancy", "Backtest Win Rate %"],
+                    ascending=[False, False],
+                    kind="stable",
+                    inplace=True,
+                )
+                st.caption(
+                    f"Setups require at least {MIN_BACKTEST_TRADES} "
+                    "historical trades and "
+                    "positive backtest expectancy. Past performance does "
+                    "not guarantee future results."
+                )
+
+                if df.empty:
+                    st.info(
+                        "No live scan matches passed the backtest filter "
+                        f"(minimum {MIN_BACKTEST_TRADES} completed trades "
+                        "and positive expectancy)."
+                    )
+                else:
+                    st.success(
+                        f"{len(df)} setups passed scanning and backtesting"
+                    )
+                    df["Shares"] = df.apply(
+                        lambda row: calculate_shares(
+                            entry=float(row["Entry"]),
+                            stop_price=float(row["Stop Loss"]),
+                            capital=float(capital),
+                            risk_per_trade=risk_per_trade,
+                        ),
+                        axis=1,
+                    )
+                    df = df[df["Shares"] > 0].copy()
+                    if df.empty:
+                        st.warning(
+                            "Backtested setups were found, but none had "
+                            "valid position sizing."
+                        )
+
+            if not df.empty:
                 display_columns = [
                     "Symbol",
                     "Direction",
@@ -206,6 +320,9 @@ if run_scan:
                     "Signal",
                     "Score",
                     "Data Time",
+                    "Backtest Trades",
+                    "Backtest Win Rate %",
+                    "Backtest Expectancy",
                 ]
                 available_columns = [
                     column
@@ -645,14 +762,7 @@ if st.button("Clear All Open Paper Trades"):
 show_paper_trading()
 
 st.divider()
-st.subheader("Backtesting Engine")
-
-bt_days = st.slider(
-    "Backtest Period (Days)",
-    10,
-    60,
-    20,
-)
+st.subheader("Full-Universe Historical Backtest")
 
 if st.button("Run Backtest"):
     with st.spinner(
@@ -662,14 +772,14 @@ if st.button("Run Backtest"):
             from backtester import backtest_strategy
 
             summary, trades_df, equity = backtest_strategy(
-    nifty500_tickers,
-    days=bt_days,
-    min_change=min_change,
-    stop_pct=1.2,
-    target_r=2.0,
-    risk_pct=risk_per_trade,
-    strategy=strategy,
-)
+                nifty500_tickers,
+                days=bt_days,
+                min_change=min_change,
+                stop_pct=1.2,
+                target_r=2.0,
+                risk_pct=risk_per_trade,
+                strategy=strategy,
+            )
 
             if "error" in summary:
                 st.error(summary["error"])
