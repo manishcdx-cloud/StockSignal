@@ -1,11 +1,22 @@
+"""
+StockSignal intraday backtester
+Compatible with the existing app.py call:
+    backtest_strategy(tickers, days=..., min_change=..., stop_pct=...,
+                      target_r=..., risk_pct=..., strategy=...)
+
+Data source: yfinance 5-minute NSE candles. Yahoo Finance generally limits
+5-minute history to roughly the most recent 60 calendar days.
+"""
 from datetime import datetime, timedelta
-import pandas as _dt
+import logging
+import math
+import time
 
 import pandas as pd
 import yfinance as yf
 
-
 IST = "Asia/Kolkata"
+LOGGER = logging.getLogger(__name__)
 
 STRATEGIES = [
     "Trade Guru Confluence",
@@ -22,1033 +33,455 @@ STRATEGIES = [
     "Volume Breakout",
 ]
 
+REQUIRED = ["Open", "High", "Low", "Close", "Volume"]
+
 
 def _to_ist(frame):
+    frame = frame.copy()
     if frame.index.tz is None:
-        return frame.tz_localize("UTC").tz_convert(IST)
-    return frame.tz_convert(IST)
+        frame.index = frame.index.tz_localize("UTC")
+    frame.index = frame.index.tz_convert(IST)
+    return frame
 
 
-def _calculate_atr(frame, period=14):
-    if frame is None or len(frame) < period + 1:
-        return None
-
-    high_low = frame["High"] - frame["Low"]
-    high_close = (frame["High"] - frame["Close"].shift()).abs()
-    low_close = (frame["Low"] - frame["Close"].shift()).abs()
-
-    true_range = pd.concat(
-        [high_low, high_close, low_close],
-        axis=1,
-    ).max(axis=1)
-
-    value = true_range.rolling(period).mean().iloc[-1]
-    if pd.isna(value) or value <= 0:
-        return None
-    return float(value)
-
-
-def _calculate_vwap(frame):
+def _clean_history(frame):
     if frame is None or frame.empty:
+        return pd.DataFrame(columns=REQUIRED)
+    # yfinance may return MultiIndex columns even for one ticker.
+    if isinstance(frame.columns, pd.MultiIndex):
+        frame.columns = frame.columns.get_level_values(0)
+    missing = [c for c in REQUIRED if c not in frame.columns]
+    if missing:
+        raise ValueError("Missing OHLCV columns: " + ", ".join(missing))
+    frame = _to_ist(frame[REQUIRED])
+    for col in REQUIRED:
+        frame[col] = pd.to_numeric(frame[col], errors="coerce")
+    frame = frame.dropna(subset=["Open", "High", "Low", "Close"])
+    frame = frame[(frame["Close"] > 0) & (frame["High"] >= frame["Low"])]
+    frame = frame[~frame.index.duplicated(keep="last")].sort_index()
+    frame["Volume"] = frame["Volume"].fillna(0).clip(lower=0)
+    # Restrict to regular NSE cash-market session.
+    frame = frame.between_time("09:15", "15:30")
+    return frame
+
+
+def _atr(frame, period=14):
+    prev = frame["Close"].shift(1)
+    tr = pd.concat([
+        frame["High"] - frame["Low"],
+        (frame["High"] - prev).abs(),
+        (frame["Low"] - prev).abs(),
+    ], axis=1).max(axis=1)
+    return tr.rolling(period, min_periods=max(3, period // 2)).mean()
+
+
+def _rsi(close, period=14):
+    delta = close.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / period, adjust=False,
+                                    min_periods=period).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False,
+                                      min_periods=period).mean()
+    rs = gain / loss.replace(0, float("nan"))
+    result = 100 - 100 / (1 + rs)
+    result = result.mask((loss == 0) & (gain > 0), 100)
+    result = result.mask((gain == 0) & (loss > 0), 0)
+    return result
+
+
+def _day_vwap(day):
+    vol = day["Volume"].fillna(0)
+    total = vol.cumsum().replace(0, float("nan"))
+    typical = (day["High"] + day["Low"] + day["Close"]) / 3
+    return (typical * vol).cumsum() / total
+
+
+def _relative_volume(day, idx, prior_days):
+    """Cumulative volume through this bar vs same elapsed bars on prior days."""
+    elapsed = idx + 1
+    current = float(day["Volume"].iloc[:elapsed].sum())
+    samples = []
+    for prior in prior_days:
+        if len(prior) >= elapsed:
+            samples.append(float(prior["Volume"].iloc[:elapsed].sum()))
+    baseline = sum(samples) / len(samples) if samples else 0.0
+    if baseline > 0:
+        return current / baseline
+    # No prior baseline: do not manufacture a high relative-volume reading.
+    return 0.0
+
+
+def _signal(strategy, day, idx, prior_days, min_change, stop_pct, target_r):
+    """Evaluate only candles up to idx. Returns None or signal dictionary."""
+    upto = day.iloc[:idx + 1]
+    if len(upto) < 3:
         return None
 
-    volume = frame["Volume"].fillna(0)
-    if volume.sum() <= 0:
+    close = float(upto["Close"].iloc[-1])
+    day_open = float(day["Open"].iloc[0])
+    if close <= 0 or day_open <= 0:
         return None
 
-    typical = (frame["High"] + frame["Low"] + frame["Close"]) / 3
-    vwap = ((typical * volume).cumsum() / volume.cumsum()).iloc[-1]
-
+    change = (close / day_open - 1) * 100
+    vwap_series = _day_vwap(upto)
+    vwap = vwap_series.iloc[-1]
     if pd.isna(vwap):
         return None
-    return float(vwap)
+    above_vwap = close > float(vwap)
+    relvol = _relative_volume(day, idx, prior_days)
+    prior = prior_days[-1] if prior_days else None
+    pdh = float(prior["High"].max()) if prior is not None else None
+    pdl = float(prior["Low"].min()) if prior is not None else None
+    prev_close = float(prior["Close"].iloc[-1]) if prior is not None else None
 
+    direction = signal_name = None
+    score = None
+    c = upto["Close"]
+    ema20 = c.ewm(span=20, adjust=False).mean()
+    ema50 = c.ewm(span=50, adjust=False).mean()
+    macd = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
+    macd_sig = macd.ewm(span=9, adjust=False).mean()
+    rsi = _rsi(c)
+    atr = _atr(upto).iloc[-1]
+    if pd.isna(atr) or atr <= 0:
+        atr = close * 0.008
 
-def _calculate_rsi(close, period=14):
-    delta = close.diff()
-    gain = delta.where(delta > 0, 0).rolling(period).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(period).mean()
+    # Opening range is formed only from the opening bars; don't evaluate
+    # breakouts until the full range has completed.
+    mins = {"ORB 15min": 3, "ORB 30min + VWAP": 6}
+    if strategy in mins:
+        n = mins[strategy]
+        if idx < n:
+            return None
+        opening = day.iloc[:n]
+        range_high, range_low = float(opening["High"].max()), float(opening["Low"].min())
+        vol_threshold = 1.5 if n == 3 else 1.7
+        if close > range_high and above_vwap and relvol >= vol_threshold:
+            direction, signal_name = "BUY", f"ORB {n * 5} Long"
+        elif close < range_low and not above_vwap and relvol >= vol_threshold:
+            direction, signal_name = "SELL", f"ORB {n * 5} Short"
 
-    rs = gain / loss
-    rsi = 100 - (100 / (1 + rs))
-    return rsi.replace([float("inf"), float("-inf")], 100)
-
-
-def _relative_volume(day_data, signal_index, prior_days):
-    elapsed_bars = signal_index + 1
-    current_volume = float(
-        day_data["Volume"].iloc[:elapsed_bars].sum()
-    )
-
-    prior_volumes = []
-    for prior_day in prior_days:
-        if len(prior_day) >= elapsed_bars:
-            prior_volumes.append(
-                float(prior_day["Volume"].iloc[:elapsed_bars].sum())
-            )
-
-    if prior_volumes:
-        average = sum(prior_volumes) / len(prior_volumes)
-        return current_volume / average if average > 0 else 0.0
-
-    elapsed_average = float(
-        day_data["Volume"].iloc[:elapsed_bars].mean()
-    )
-    if elapsed_average <= 0:
-        return 0.0
-
-    # Diagnostic fallback only. Prefer a prior-session baseline.
-    return current_volume / (elapsed_average * elapsed_bars)
-
-
-def _higher_timeframe_bias(available, direction):
-    if available is None or len(available) < 10:
-        return False
-
-    try:
-        bars15 = (
-            available.resample("15min")
-            .agg({
-                "Open": "first",
-                "High": "max",
-                "Low": "min",
-                "Close": "last",
-                "Volume": "sum",
-            })
-            .dropna()
-        )
-
-        if len(bars15) < 5:
-            return False
-
-        ema9 = bars15["Close"].ewm(span=9, adjust=False).mean()
-        ema21 = bars15["Close"].ewm(span=21, adjust=False).mean()
-        close = float(bars15["Close"].iloc[-1])
-
-        if direction == "BUY":
-            return close > ema9.iloc[-1] and ema9.iloc[-1] >= ema21.iloc[-1]
-
-        return close < ema9.iloc[-1] and ema9.iloc[-1] <= ema21.iloc[-1]
-    except Exception:
-        return False
-
-
-def _supertrend_signal(frame, period=10, multiplier=3.0):
-    if frame is None or len(frame) < period + 5:
-        return None, None
-
-    atr = _calculate_atr(frame, period)
-    if atr is None:
-        return None, None
-
-    hl2 = (frame["High"] + frame["Low"]) / 2
-    upper = hl2 + multiplier * atr
-    lower = hl2 - multiplier * atr
-
-    last = frame.iloc[-1]
-    previous = frame.iloc[-2]
-
-    if last["Close"] > upper.iloc[-1] and previous["Close"] <= upper.iloc[-2]:
-        return "Supertrend Long", "BUY"
-
-    if last["Close"] < lower.iloc[-1] and previous["Close"] >= lower.iloc[-2]:
-        return "Supertrend Short", "SELL"
-
-    return None, None
-
-
-def _macd_signal(frame):
-    if frame is None or len(frame) < 35:
-        return None, None
-
-    close = frame["Close"]
-    macd = (
-        close.ewm(span=12, adjust=False).mean()
-        - close.ewm(span=26, adjust=False).mean()
-    )
-    signal = macd.ewm(span=9, adjust=False).mean()
-
-    if macd.iloc[-1] > signal.iloc[-1] and macd.iloc[-2] <= signal.iloc[-2]:
-        return "MACD Cross Long", "BUY"
-
-    if macd.iloc[-1] < signal.iloc[-1] and macd.iloc[-2] >= signal.iloc[-2]:
-        return "MACD Cross Short", "SELL"
-
-    return None, None
-
-
-def _rsi_bollinger_signal(frame):
-    if frame is None or len(frame) < 30:
-        return None, None
-
-    close = frame["Close"]
-    middle = close.rolling(20).mean()
-    deviation = close.rolling(20).std()
-    upper = middle + 2 * deviation
-    lower = middle - 2 * deviation
-
-    bandwidth = (upper - lower) / middle
-    rsi = _calculate_rsi(close)
-
-    if pd.isna(bandwidth.iloc[-1]) or pd.isna(rsi.iloc[-1]):
-        return None, None
-
-    average_bandwidth = bandwidth.tail(20).mean()
-    if bandwidth.iloc[-1] >= average_bandwidth * 0.7:
-        return None, None
-
-    bullish_divergence = (
-        close.iloc[-1] < close.iloc[-2]
-        and rsi.iloc[-1] > rsi.iloc[-2]
-        and rsi.iloc[-1] < 40
-    )
-    bearish_divergence = (
-        close.iloc[-1] > close.iloc[-2]
-        and rsi.iloc[-1] < rsi.iloc[-2]
-        and rsi.iloc[-1] > 60
-    )
-
-    if bullish_divergence:
-        return "RSI Divergence + BB Squeeze Long", "BUY"
-    if bearish_divergence:
-        return "RSI Divergence + BB Squeeze Short", "SELL"
-
-    return None, None
-
-
-def _ema_crossover_signal(frame):
-    if frame is None or len(frame) < 60:
-        return None, None
-
-    ema20 = frame["Close"].ewm(span=20, adjust=False).mean()
-    ema50 = frame["Close"].ewm(span=50, adjust=False).mean()
-
-    bullish = (
-        ema20.iloc[-2] <= ema50.iloc[-2]
-        and ema20.iloc[-1] > ema50.iloc[-1]
-        and frame["Close"].iloc[-1] > ema20.iloc[-1]
-    )
-    bearish = (
-        ema20.iloc[-2] >= ema50.iloc[-2]
-        and ema20.iloc[-1] < ema50.iloc[-1]
-        and frame["Close"].iloc[-1] < ema20.iloc[-1]
-    )
-
-    if bullish:
-        return "EMA 20/50 Crossover Long", "BUY"
-    if bearish:
-        return "EMA 20/50 Crossover Short", "SELL"
-
-    return None, None
-
-
-def _opening_range(day_data, minutes):
-    required_bars = minutes // 5
-    if len(day_data) < required_bars:
-        return None, None
-
-    opening = day_data.iloc[:required_bars]
-    return float(opening["High"].max()), float(opening["Low"].min())
-
-
-def _get_previous_session_levels(prior_days):
-    if not prior_days:
-        return None, None, None
-
-    previous = prior_days[-1]
-    return (
-        float(previous["High"].max()),
-        float(previous["Low"].min()),
-        float(previous["Close"].iloc[-1]),
-    )
-
-
-def _get_signal(
-    strategy,
-    history_to_signal,
-    day_data,
-    signal_index,
-    prior_days,
-    min_change,
-):
-    signal_day = day_data.iloc[:signal_index + 1]
-    if signal_day.empty:
-        return None
-
-    ltp = float(signal_day["Close"].iloc[-1])
-    open_price = float(day_data["Open"].iloc[0])
-
-    if ltp <= 0 or open_price <= 0:
-        return None
-
-    change_pct = (ltp - open_price) / open_price * 100
-    vwap = _calculate_vwap(signal_day)
-    if vwap is None:
-        return None
-
-    above_vwap = ltp > vwap
-    rel_volume = _relative_volume(
-        day_data,
-        signal_index,
-        prior_days,
-    )
-
-    previous_high, previous_low, previous_close = (
-        _get_previous_session_levels(prior_days)
-    )
-
-    or15_high, or15_low = _opening_range(day_data, 15)
-    or30_high, or30_low = _opening_range(day_data, 30)
-
-    score = 0
-    reasons = []
-    signal = None
-    direction = None
-
-    if strategy == "Trade Guru Confluence":
-        if abs(change_pct) >= min_change:
-            score += 2
-            reasons.append("Momentum")
-
-        if rel_volume > 2.0:
-            score += 2
-            reasons.append("High RelVol")
-        elif rel_volume > 1.5:
+    elif strategy == "Trade Guru Confluence":
+        proposed = "BUY" if change > 0 else "SELL"
+        aligned = (proposed == "BUY" and above_vwap) or (proposed == "SELL" and not above_vwap)
+        score = (2 if abs(change) >= min_change else 0)
+        score += 2 if relvol >= 2 else (1 if relvol >= 1.5 else 0)
+        score += 2 if aligned else 0
+        if pdh is not None and ((proposed == "BUY" and close > pdh) or
+                                (proposed == "SELL" and close < pdl)):
             score += 1
-            reasons.append("RelVol")
-
-        if (
-            (change_pct > 0 and above_vwap)
-            or (change_pct < 0 and not above_vwap)
-        ):
-            score += 2
-            reasons.append("VWAP")
-
-        if or15_high is not None:
-            if ltp > or15_high and above_vwap:
-                score += 2
-                reasons.append("ORB15")
-            elif ltp < or15_low and not above_vwap:
-                score += 2
-                reasons.append("ORB15")
-
-        if previous_high is not None:
-            if ltp > previous_high and above_vwap:
+        if len(upto) >= 27:
+            if ((proposed == "BUY" and macd.iloc[-1] > macd_sig.iloc[-1]) or
+                (proposed == "SELL" and macd.iloc[-1] < macd_sig.iloc[-1])):
                 score += 1
-                reasons.append("PDH Break")
-            elif ltp < previous_low and not above_vwap:
-                score += 1
-                reasons.append("PDL Break")
-
-        supertrend_signal, _ = _supertrend_signal(signal_day)
-        if supertrend_signal:
-            score += 1
-            reasons.append("Supertrend")
-
-        macd_signal, _ = _macd_signal(history_to_signal)
-        if macd_signal:
-            score += 1
-            reasons.append("MACD")
-
-        proposed_direction = "BUY" if change_pct > 0 else "SELL"
-
-        if _higher_timeframe_bias(signal_day, proposed_direction):
-            score += 2
-            reasons.append("HTF")
-
-        if score >= 8:
-            direction = proposed_direction
-            signal = " + ".join(reasons)
+        if score >= 6 and aligned and abs(change) >= min_change:
+            direction, signal_name = proposed, "Confluence (" + str(score) + "/8)"
 
     elif strategy == "Momentum + VWAP":
-        if abs(change_pct) >= min_change and rel_volume > 1.7:
-            proposed_direction = "BUY" if change_pct > 0 else "SELL"
-            matches_vwap = (
-                proposed_direction == "BUY" and above_vwap
-            ) or (
-                proposed_direction == "SELL" and not above_vwap
-            )
-
-            if matches_vwap and _higher_timeframe_bias(
-                signal_day,
-                proposed_direction,
-            ):
-                direction = proposed_direction
-                signal = "Momentum + VWAP + HTF"
-
-    elif strategy in ("ORB 15min", "ORB 30min + VWAP"):
-        if strategy == "ORB 15min":
-            range_high = or15_high
-            range_low = or15_low
-            minutes = 15
-            minimum_volume = 1.6
-        else:
-            range_high = or30_high
-            range_low = or30_low
-            minutes = 30
-            minimum_volume = 1.8
-
-        if range_high is not None and range_low is not None:
-            if (
-                ltp > range_high
-                and above_vwap
-                and rel_volume > minimum_volume
-                and _higher_timeframe_bias(signal_day, "BUY")
-            ):
-                direction = "BUY"
-                signal = f"ORB {minutes} Long"
-            elif (
-                ltp < range_low
-                and not above_vwap
-                and rel_volume > minimum_volume
-                and _higher_timeframe_bias(signal_day, "SELL")
-            ):
-                direction = "SELL"
-                signal = f"ORB {minutes} Short"
+        proposed = "BUY" if change > 0 else "SELL"
+        if abs(change) >= min_change and relvol >= 1.5 and (
+            (proposed == "BUY" and above_vwap) or
+            (proposed == "SELL" and not above_vwap)
+        ):
+            direction, signal_name = proposed, "Momentum + VWAP"
 
     elif strategy == "Previous Day High/Low Breakout":
-        if previous_high is not None:
-            if (
-                ltp > previous_high
-                and above_vwap
-                and rel_volume > 1.5
-                and _higher_timeframe_bias(signal_day, "BUY")
-            ):
-                direction = "BUY"
-                signal = "PDH Breakout"
-            elif (
-                ltp < previous_low
-                and not above_vwap
-                and rel_volume > 1.5
-                and _higher_timeframe_bias(signal_day, "SELL")
-            ):
-                direction = "SELL"
-                signal = "PDL Breakout"
+        if pdh is not None and close > pdh and above_vwap and relvol >= 1.2:
+            direction, signal_name = "BUY", "Previous Day High Breakout"
+        elif pdl is not None and close < pdl and not above_vwap and relvol >= 1.2:
+            direction, signal_name = "SELL", "Previous Day Low Breakout"
 
-    elif strategy == "Narrow CPR Breakout":
-        if prior_days:
-            previous_day = prior_days[-1]
-            high = float(previous_day["High"].max())
-            low = float(previous_day["Low"].min())
-            close = float(previous_day["Close"].iloc[-1])
+    elif strategy == "Narrow CPR Breakout" and prior is not None:
+        high, low, prevc = float(prior["High"].max()), float(prior["Low"].min()), prev_close
+        pivot = (high + low + prevc) / 3
+        bc, tc = (high + low) / 2, 2 * pivot - (high + low) / 2
+        if abs(tc - bc) / close * 100 < 0.5:
+            if close > max(bc, tc) and above_vwap and relvol >= 1.2:
+                direction, signal_name = "BUY", "Narrow CPR Upside Breakout"
+            elif close < min(bc, tc) and not above_vwap and relvol >= 1.2:
+                direction, signal_name = "SELL", "Narrow CPR Downside Breakout"
 
-            pivot = (high + low + close) / 3
-            bc = (high + low) / 2
-            tc = 2 * pivot - bc
-            width_pct = abs(tc - bc) / ltp * 100
+    elif strategy == "Gap & Go" and prev_close and prev_close > 0:
+        gap = (day_open / prev_close - 1) * 100
+        if gap >= 0.5 and close > day_open and above_vwap and relvol >= 1.2:
+            direction, signal_name = "BUY", "Gap & Go Long"
+        elif gap <= -0.5 and close < day_open and not above_vwap and relvol >= 1.2:
+            direction, signal_name = "SELL", "Gap & Go Short"
 
-            if width_pct < 0.35:
-                if ltp > max(bc, tc) and above_vwap and rel_volume > 1.5:
-                    direction = "BUY"
-                    signal = "Narrow CPR Upside Breakout"
-                elif (
-                    ltp < min(bc, tc)
-                    and not above_vwap
-                    and rel_volume > 1.5
-                ):
-                    direction = "SELL"
-                    signal = "Narrow CPR Downside Breakout"
+    elif strategy == "RSI Divergence + BB Squeeze" and len(upto) >= 35:
+        mid = c.rolling(20).mean()
+        sd = c.rolling(20).std()
+        bandwidth = (4 * sd / mid).replace([float("inf"), -float("inf")], float("nan"))
+        squeezed = bandwidth.iloc[-1] < bandwidth.tail(20).median() * 0.8
+        if squeezed and len(rsi.dropna()) >= 2:
+            if c.iloc[-1] < c.iloc[-2] and rsi.iloc[-1] > rsi.iloc[-2] and rsi.iloc[-1] < 45 and above_vwap:
+                direction, signal_name = "BUY", "RSI Bullish Divergence + BB Squeeze"
+            elif c.iloc[-1] > c.iloc[-2] and rsi.iloc[-1] < rsi.iloc[-2] and rsi.iloc[-1] > 55 and not above_vwap:
+                direction, signal_name = "SELL", "RSI Bearish Divergence + BB Squeeze"
 
-    elif strategy == "Gap & Go":
-        if previous_close is not None and previous_close > 0:
-            gap_pct = (
-                (open_price - previous_close)
-                / previous_close
-                * 100
-            )
+    elif strategy == "EMA Crossover (20/50)" and len(upto) >= 55:
+        if ema20.iloc[-2] <= ema50.iloc[-2] and ema20.iloc[-1] > ema50.iloc[-1] and close > ema20.iloc[-1]:
+            direction, signal_name = "BUY", "EMA 20/50 Bullish Crossover"
+        elif ema20.iloc[-2] >= ema50.iloc[-2] and ema20.iloc[-1] < ema50.iloc[-1] and close < ema20.iloc[-1]:
+            direction, signal_name = "SELL", "EMA 20/50 Bearish Crossover"
 
-            if (
-                gap_pct >= 0.5
-                and ltp > open_price
-                and above_vwap
-                and rel_volume > 1.8
-            ):
-                direction = "BUY"
-                signal = "Gap & Go Long"
-            elif (
-                gap_pct <= -0.5
-                and ltp < open_price
-                and not above_vwap
-                and rel_volume > 1.8
-            ):
-                direction = "SELL"
-                signal = "Gap & Go Short"
+    elif strategy == "Supertrend" and len(upto) >= 15:
+        # ATR-band trend proxy with prior-bar comparison; causal at this candle.
+        mid = (upto["High"] + upto["Low"]) / 2
+        upper, lower = mid + 3 * _atr(upto), mid - 3 * _atr(upto)
+        if close > upper.iloc[-1] and float(c.iloc[-2]) <= float(upper.iloc[-2]):
+            direction, signal_name = "BUY", "Supertrend Bullish Flip"
+        elif close < lower.iloc[-1] and float(c.iloc[-2]) >= float(lower.iloc[-2]):
+            direction, signal_name = "SELL", "Supertrend Bearish Flip"
 
-    elif strategy == "RSI Divergence + BB Squeeze":
-        signal, direction = _rsi_bollinger_signal(signal_day)
-
-        if signal and direction:
-            if not _higher_timeframe_bias(signal_day, direction):
-                signal, direction = None, None
-            elif direction == "BUY" and not above_vwap:
-                signal, direction = None, None
-            elif direction == "SELL" and above_vwap:
-                signal, direction = None, None
-
-    elif strategy == "EMA Crossover (20/50)":
-        signal, direction = _ema_crossover_signal(history_to_signal)
-
-        if signal and direction:
-            if not _higher_timeframe_bias(signal_day, direction):
-                signal, direction = None, None
-            elif rel_volume < 1.2:
-                signal, direction = None, None
-
-    elif strategy == "Supertrend":
-        signal, direction = _supertrend_signal(signal_day)
-
-        if signal and direction:
-            if (
-                not _higher_timeframe_bias(signal_day, direction)
-                or rel_volume < 1.4
-            ):
-                signal, direction = None, None
-
-    elif strategy == "MACD Crossover":
-        signal, direction = _macd_signal(history_to_signal)
-
-        if signal and direction:
-            if (
-                not _higher_timeframe_bias(signal_day, direction)
-                or rel_volume < 1.4
-            ):
-                signal, direction = None, None
+    elif strategy == "MACD Crossover" and len(upto) >= 35:
+        if macd.iloc[-2] <= macd_sig.iloc[-2] and macd.iloc[-1] > macd_sig.iloc[-1]:
+            direction, signal_name = "BUY", "MACD Bullish Crossover"
+        elif macd.iloc[-2] >= macd_sig.iloc[-2] and macd.iloc[-1] < macd_sig.iloc[-1]:
+            direction, signal_name = "SELL", "MACD Bearish Crossover"
 
     elif strategy == "Volume Breakout":
-        if rel_volume > 2.2 and abs(change_pct) >= min_change:
-            proposed_direction = "BUY" if change_pct > 0 else "SELL"
-            matches_vwap = (
-                proposed_direction == "BUY" and above_vwap
-            ) or (
-                proposed_direction == "SELL" and not above_vwap
-            )
+        proposed = "BUY" if change > 0 else "SELL"
+        if relvol >= 1.8 and abs(change) >= min_change and (
+            (proposed == "BUY" and above_vwap) or
+            (proposed == "SELL" and not above_vwap)
+        ):
+            direction, signal_name = proposed, "Volume Breakout"
 
-            if matches_vwap and _higher_timeframe_bias(
-                signal_day,
-                proposed_direction,
-            ):
-                direction = proposed_direction
-                signal = "Volume Breakout"
-
-    if not signal or not direction:
+    if not direction:
         return None
 
-    atr = _calculate_atr(signal_day)
-    if atr is None:
-        atr = ltp * 0.008
-
-    lookback = signal_day.tail(12)
-
-    if direction == "BUY":
-        structure = float(lookback["Low"].min())
-        stop = min(
-            ltp - atr * 1.6,
-            structure - atr * 0.3,
-        )
-        stop = max(stop, ltp * 0.975)
-        stop = min(stop, ltp * 0.992)
-
-        risk = ltp - stop
-        target = ltp + risk * 2.0
-    else:
-        structure = float(lookback["High"].max())
-        stop = max(
-            ltp + atr * 1.6,
-            structure + atr * 0.3,
-        )
-        stop = min(stop, ltp * 1.025)
-        stop = max(stop, ltp * 1.008)
-
-        risk = stop - ltp
-        target = ltp - risk * 2.0
-
-    if risk <= 0 or target <= 0:
+    # Use user-configured stop_pct and target_r. Keep stop on the valid side.
+    stop_distance = max(close * max(float(stop_pct), 0.05) / 100,
+                        float(atr) * 0.8)
+    stop_distance = min(stop_distance, close * 0.03)
+    stop = close - stop_distance if direction == "BUY" else close + stop_distance
+    target = close + stop_distance * float(target_r) if direction == "BUY" else close - stop_distance * float(target_r)
+    if target <= 0:
         return None
-
     return {
-        "Direction": direction,
-        "Signal": signal,
-        "Score": score if strategy == "Trade Guru Confluence" else None,
-        "Signal Close": ltp,
-        "Stop": float(stop),
-        "Target": float(target),
-        "ATR": float(atr),
-        "Rel Volume": float(rel_volume),
-        "VWAP": float(vwap),
-        "Change %": float(change_pct),
+        "Direction": direction, "Signal": signal_name, "Score": score,
+        "Signal Close": close, "Stop": stop, "Target": target,
+        "ATR": float(atr), "Rel Volume": float(relvol),
+        "VWAP": float(vwap), "Change %": float(change),
     }
 
 
-def _slipped_fill(price, action, slippage_pct):
-    if action == "BUY":
-        return price * (1 + slippage_pct / 100)
-    return price * (1 - slippage_pct / 100)
+def _slipped(price, side, slippage_pct):
+    factor = max(0.0, float(slippage_pct)) / 100
+    return price * (1 + factor) if side == "BUY" else price * (1 - factor)
 
 
-def _simulate_exit(
-    day_data,
-    entry_index,
-    direction,
-    stop,
-    target,
-    max_hold_bars,
-    slippage_pct,
-):
-    end_index = min(len(day_data), entry_index + max_hold_bars)
-
-    for index in range(entry_index, end_index):
-        row = day_data.iloc[index]
-        open_price = float(row["Open"])
-        high = float(row["High"])
-        low = float(row["Low"])
-
+def _simulate_exit(day, entry_idx, direction, stop, target,
+                   max_hold_bars, slippage_pct):
+    end = min(len(day), entry_idx + max(1, int(max_hold_bars)))
+    for i in range(entry_idx, end):
+        row = day.iloc[i]
+        op, hi, lo = float(row.Open), float(row.High), float(row.Low)
         if direction == "BUY":
-            if low <= stop:
-                return (
-                    index,
-                    _slipped_fill(stop, "SELL", slippage_pct),
-                    "STOP",
-                )
-            if high >= target:
-                return (
-                    index,
-                    _slipped_fill(target, "SELL", slippage_pct),
-                    "TARGET",
-                )
+            if op <= stop:  # gap through stop: fill at open, not stop
+                return i, _slipped(op, "SELL", slippage_pct), "STOP_GAP"
+            if op >= target:
+                return i, _slipped(target, "SELL", slippage_pct), "TARGET"
+            hit_stop, hit_target = lo <= stop, hi >= target
         else:
-            if high >= stop:
-                return (
-                    index,
-                    _slipped_fill(stop, "BUY", slippage_pct),
-                    "STOP",
-                )
-            if low <= target:
-                return (
-                    index,
-                    _slipped_fill(target, "BUY", slippage_pct),
-                    "TARGET",
-                )
-
-    last_index = end_index - 1
-    raw_exit = float(day_data["Close"].iloc[last_index])
-    exit_action = "SELL" if direction == "BUY" else "BUY"
-
-    return (
-        last_index,
-        _slipped_fill(raw_exit, exit_action, slippage_pct),
-        "TIME_EXIT",
-    )
+            if op >= stop:
+                return i, _slipped(op, "BUY", slippage_pct), "STOP_GAP"
+            if op <= target:
+                return i, _slipped(target, "BUY", slippage_pct), "TARGET"
+            hit_stop, hit_target = hi >= stop, lo <= target
+        # With 5m OHLC only, if both are touched their order is unknowable.
+        # Conservative assumption: stop executes first.
+        if hit_stop:
+            side = "SELL" if direction == "BUY" else "BUY"
+            return i, _slipped(stop, side, slippage_pct), "STOP"
+        if hit_target:
+            side = "SELL" if direction == "BUY" else "BUY"
+            return i, _slipped(target, side, slippage_pct), "TARGET"
+    last = max(entry_idx, end - 1)
+    raw = float(day["Close"].iloc[last])
+    side = "SELL" if direction == "BUY" else "BUY"
+    return last, _slipped(raw, side, slippage_pct), "TIME_EXIT"
 
 
 def backtest_strategy(
-    tickers,
-    days=30,
-    min_change=1.5,
-    stop_pct=1.2,
-    target_r=2.0,
-    risk_pct=0.5,
-    strategy="Trade Guru Confluence",
-    slippage_pct=0.05,
-    cost_pct=0.05,
-    max_hold_bars=30,
-    max_open_positions=6,
-    max_portfolio_risk_pct=1.0,
-    max_symbols=30,
+    tickers, days=30, min_change=1.5, stop_pct=1.2, target_r=2.0,
+    risk_pct=0.5, strategy="Trade Guru Confluence", slippage_pct=0.05,
+    cost_pct=0.05, max_hold_bars=30, max_open_positions=6,
+    max_portfolio_risk_pct=1.0, max_symbols=30, **kwargs
 ):
     if strategy not in STRATEGIES:
-        return {
-            "error": (
-                f"Unknown strategy: {strategy}. "
-                f"Choose one of: {', '.join(STRATEGIES)}"
-            )
-        }, pd.DataFrame(), [100000.0]
+        return {"error": f"Unknown strategy: {strategy}"}, pd.DataFrame(), [100000.0]
+    if not tickers:
+        return {"error": "No symbols supplied to the backtester."}, pd.DataFrame(), [100000.0]
+    if int(days) < 1 or int(max_symbols) < 1:
+        return {"error": "Backtest days and max_symbols must be positive."}, pd.DataFrame(), [100000.0]
 
-    capital = 100000.0
-    starting_capital = capital
-    equity_curve = [capital]
-    peak_equity = capital
-    max_drawdown = 0.0
-    errors = []
+    starting_capital = 100000.0
+    equity = starting_capital
+    equity_curve = [equity]
+    peak = equity
+    max_dd = 0.0
+    candidates, errors = [], []
+    symbols = list(dict.fromkeys(str(t).replace(".NS", "").strip() for t in tickers if str(t).strip()))[:int(max_symbols)]
 
-    end_date = datetime.now()
-    start_date = end_date - timedelta(days=max(days * 2 + 25, 90))
-    symbols = list(tickers)[:max_symbols]
+    # Yahoo 5m interval is limited to approximately 60 days. Add warm-up sessions.
+    end_dt = datetime.now()
+    calendar_days = min(59, max(int(days) * 2 + 15, 30))
+    start_dt = end_dt - timedelta(days=calendar_days)
+    selected_days_count = int(days)
 
-    candidates = []
-
-    for ticker in symbols:
-        symbol = str(ticker).replace(".NS", "").strip()
-        if not symbol:
-            continue
-
+    for symbol in symbols:
         try:
-            history = yf.Ticker(f"{symbol}.NS").history(
-                start=start_date.strftime("%Y-%m-%d"),
-                end=(end_date + timedelta(days=1)).strftime("%Y-%m-%d"),
-                interval="5m",
-                auto_adjust=True,
+            raw = yf.Ticker(f"{symbol}.NS").history(
+                start=start_dt.strftime("%Y-%m-%d"),
+                end=(end_dt + timedelta(days=1)).strftime("%Y-%m-%d"),
+                interval="5m", auto_adjust=True, actions=False,
+                timeout=20, raise_errors=True,
             )
-
-            if history is None or history.empty:
+            history = _clean_history(raw)
+            if history.empty:
+                errors.append(f"{symbol}: no 5-minute data returned")
                 continue
 
-            history = _to_ist(history)
-
-            required_columns = [
-                "Open",
-                "High",
-                "Low",
-                "Close",
-                "Volume",
-            ]
-
-            if any(column not in history.columns for column in required_columns):
+            # Distinct session dates, and per-session data.
+            history = history.copy()
+            history["_session"] = history.index.date
+            dates = sorted(history["_session"].unique())
+            if not dates:
+                errors.append(f"{symbol}: no valid NSE sessions")
                 continue
+            sessions = {d: history.loc[history["_session"] == d, REQUIRED].copy() for d in dates}
+            selected = dates[-selected_days_count:]
 
-            history = history[required_columns].dropna()
-            history = history[~history.index.duplicated(keep="last")]
-            history = history.sort_index()
-
-            if len(history) < 100:
-                continue
-
-            history["Date"] = history.index.date
-            dates = sorted(history["Date"].unique())
-            selected_dates = dates[-days:]
-            if len(selected_dates) < 3:
-                continue
-
-            day_frames = {
-                date: history[history["Date"] == date]
-                .drop(columns=["Date"])
-                .copy()
-                for date in dates
-            }
-
-            for date in selected_dates:
-                day_data = day_frames[date]
-
-                if len(day_data) < 20:
+            for date in selected:
+                day = sessions[date]
+                # Need sufficient intraday bars for stable VWAP/indicators,
+                # but do not impose a blanket 20-bar warm-up on all strategies.
+                if len(day) < 4:
                     continue
-
-                prior_dates = [
-                    prior
-                    for prior in dates
-                    if prior < date
-                ][-10:]
-
-                prior_days = [
-                    day_frames[prior]
-                    for prior in prior_dates
-                    if prior in day_frames
-                    and len(day_frames[prior]) >= 20
-                ]
-
-                for signal_index in range(19, len(day_data) - 1):
-                    signal_time = day_data.index[signal_index]
-
-                    history_to_signal = history.loc[
-                        history.index <= signal_time,
-                        required_columns,
-                    ]
-
-                    signal_info = _get_signal(
-                        strategy=strategy,
-                        history_to_signal=history_to_signal,
-                        day_data=day_data,
-                        signal_index=signal_index,
-                        prior_days=prior_days,
-                        min_change=min_change,
-                    )
-
-                    if signal_info is None:
+                prior_dates = [d for d in dates if d < date][-10:]
+                prior = [sessions[d] for d in prior_dates if len(sessions[d]) >= 4]
+                # Scan from the first possible completed candle. Individual
+                # strategies enforce their own true warm-up requirements.
+                for idx in range(2, len(day) - 1):
+                    info = _signal(strategy, day, idx, prior, float(min_change), float(stop_pct), float(target_r))
+                    if info is None:
                         continue
-
-                    entry_index = signal_index + 1
-                    if entry_index >= len(day_data):
+                    entry_idx = idx + 1
+                    raw_entry = float(day["Open"].iloc[entry_idx])
+                    if not math.isfinite(raw_entry) or raw_entry <= 0:
                         continue
-
-                    direction = signal_info["Direction"]
-                    raw_entry = float(
-                        day_data["Open"].iloc[entry_index]
-                    )
-                    if raw_entry <= 0:
+                    direction = info["Direction"]
+                    entry_side = "BUY" if direction == "BUY" else "SELL"
+                    entry = _slipped(raw_entry, entry_side, slippage_pct)
+                    stop_dist = abs(info["Signal Close"] - info["Stop"])
+                    target_dist = abs(info["Target"] - info["Signal Close"])
+                    if stop_dist <= 0 or target_dist <= 0:
                         continue
-
-                    entry_action = "BUY" if direction == "BUY" else "SELL"
-                    entry = _slipped_fill(
-                        raw_entry,
-                        entry_action,
-                        slippage_pct,
-                    )
-
-                    stop_distance = abs(
-                        signal_info["Signal Close"]
-                        - signal_info["Stop"]
-                    )
-                    target_distance = abs(
-                        signal_info["Target"]
-                        - signal_info["Signal Close"]
-                    )
-
-                    if stop_distance <= 0 or target_distance <= 0:
+                    # Keep signal's risk distances when next-bar opening gaps.
+                    stop = entry - stop_dist if direction == "BUY" else entry + stop_dist
+                    target = entry + target_dist if direction == "BUY" else entry - target_dist
+                    if target <= 0:
                         continue
-
-                    if direction == "BUY":
-                        stop = entry - stop_distance
-                        target = entry + target_distance
-                    else:
-                        stop = entry + stop_distance
-                        target = entry - target_distance
-
-                    exit_index, exit_price, exit_type = _simulate_exit(
-                        day_data=day_data,
-                        entry_index=entry_index,
-                        direction=direction,
-                        stop=stop,
-                        target=target,
-                        max_hold_bars=max_hold_bars,
-                        slippage_pct=slippage_pct,
+                    exit_idx, exit_price, exit_type = _simulate_exit(
+                        day, entry_idx, direction, stop, target,
+                        max_hold_bars, slippage_pct,
                     )
-
-                    risk_per_share = abs(entry - stop)
-                    if risk_per_share <= 0:
-                        continue
-
                     candidates.append({
-                        "Symbol": symbol,
-                        "Strategy": strategy,
-                        "Date": str(date),
-                        "Signal Time": day_data.index[signal_index],
-                        "Entry Time": day_data.index[entry_index],
-                        "Exit Time": day_data.index[exit_index],
-                        "Direction": direction,
-                        "Signal": signal_info["Signal"],
-                        "Score": signal_info["Score"],
-                        "Signal Close": signal_info["Signal Close"],
-                        "Entry": entry,
-                        "Exit": exit_price,
-                        "Stop": stop,
-                        "Target": target,
-                        "Risk Per Share": risk_per_share,
-                        "Rel Volume": signal_info["Rel Volume"],
-                        "VWAP": signal_info["VWAP"],
-                        "Change %": signal_info["Change %"],
-                        "ATR": signal_info["ATR"],
+                        "Symbol": symbol, "Strategy": strategy, "Date": str(date),
+                        "Signal Time": day.index[idx], "Entry Time": day.index[entry_idx],
+                        "Exit Time": day.index[exit_idx], "Direction": direction,
+                        "Signal": info["Signal"], "Score": info["Score"],
+                        "Signal Close": info["Signal Close"], "Entry": entry,
+                        "Exit": exit_price, "Stop": stop, "Target": target,
+                        "Risk Per Share": abs(entry - stop),
+                        "Rel Volume": info["Rel Volume"], "VWAP": info["VWAP"],
+                        "Change %": info["Change %"], "ATR": info["ATR"],
                         "Exit Type": exit_type,
                     })
-
-                    # Maximum one setup per symbol per day.
+                    # One trade per symbol/session avoids repeated overlapping
+                    # signals from the same move.
                     break
-
-        except Exception as error:
-            errors.append(f"{symbol}: {error}")
+        except Exception as exc:
+            errors.append(f"{symbol}: {type(exc).__name__}: {exc}")
+            LOGGER.exception("Backtest data error for %s", symbol)
 
     if not candidates:
-        message = "No trades generated for this strategy and date range."
-        if errors:
-            message += f" Data errors occurred for {len(errors)} symbols."
-        return {"error": message}, pd.DataFrame(), equity_curve
+        diagnostics = {
+            "error": "No trades generated for this strategy and date range.",
+            "Strategy": strategy,
+            "Requested Symbols": len(symbols),
+            "Data Errors": len(errors),
+            "Data Error Samples": errors[:5],
+            "Hint": "Check yfinance access, NSE ticker symbols, selected strategy filters, and the available 5-minute history (Yahoo usually limits it to about 60 days).",
+        }
+        return diagnostics, pd.DataFrame(), equity_curve
 
-    candidates.sort(
-        key=lambda trade: (
-            trade["Entry Time"],
-            trade["Symbol"],
-        )
-    )
+    candidates.sort(key=lambda x: (x["Entry Time"], x["Symbol"]))
+    active, completed = [], []
 
-    active_positions = []
-    completed_trades = []
-
-    def close_positions_through(timestamp):
-        nonlocal capital, peak_equity, max_drawdown, equity_curve
-
-        due_positions = [
-            position
-            for position in active_positions
-            if position["Exit Time"] <= timestamp
-        ]
-
-        due_positions.sort(
-            key=lambda position: position["Exit Time"]
-        )
-
-        for position in due_positions:
-            active_positions.remove(position)
-
-            gross_pnl = (
-                (position["Exit"] - position["Entry"])
-                * position["Qty"]
-                if position["Direction"] == "BUY"
-                else (
-                    position["Entry"] - position["Exit"]
-                )
-                * position["Qty"]
-            )
-
-            estimated_cost = (
-                position["Entry"]
-                * position["Qty"]
-                * cost_pct
-                / 100
-                + position["Exit"]
-                * position["Qty"]
-                * cost_pct
-                / 100
-            )
-
-            pnl = gross_pnl - estimated_cost
-            initial_risk = (
-                position["Risk Per Share"]
-                * position["Qty"]
-            )
-            r_multiple = (
-                pnl / initial_risk
-                if initial_risk > 0
-                else 0.0
-            )
-
-            position["Gross P&L"] = gross_pnl
-            position["Costs"] = estimated_cost
-            position["P&L"] = pnl
-            position["R"] = r_multiple
-            position["Result"] = (
-                "WIN" if pnl > 0 else "LOSS"
-            )
-
-            capital += pnl
-            equity_curve.append(capital)
-
-            peak_equity = max(peak_equity, capital)
-            drawdown = (
-                (peak_equity - capital)
-                / peak_equity
-                * 100
-                if peak_equity > 0
-                else 0.0
-            )
-            max_drawdown = max(
-                max_drawdown,
-                drawdown,
-            )
-
-            completed_trades.append(position)
+    def close_through(ts):
+        nonlocal equity, peak, max_dd, equity_curve
+        due = sorted([p for p in active if p["Exit Time"] <= ts],
+                     key=lambda p: p["Exit Time"])
+        for pos in due:
+            active.remove(pos)
+            sign = 1 if pos["Direction"] == "BUY" else -1
+            gross = (pos["Exit"] - pos["Entry"]) * pos["Qty"] * sign
+            costs = (pos["Entry"] + pos["Exit"]) * pos["Qty"] * max(0, float(cost_pct)) / 100
+            pnl = gross - costs
+            initial_risk = pos["Risk Per Share"] * pos["Qty"]
+            pos.update({
+                "Gross P&L": gross, "Costs": costs, "P&L": pnl,
+                "R": pnl / initial_risk if initial_risk else 0.0,
+                "Result": "WIN" if pnl > 0 else "LOSS",
+            })
+            equity += pnl
+            equity_curve.append(equity)
+            peak = max(peak, equity)
+            max_dd = max(max_dd, (peak - equity) / peak * 100 if peak > 0 else 0)
+            completed.append(pos)
 
     for candidate in candidates:
-        close_positions_through(candidate["Entry Time"])
-
-        if len(active_positions) >= max_open_positions:
+        close_through(candidate["Entry Time"])
+        if len(active) >= int(max_open_positions):
             continue
-
-        open_risk = sum(
-            position["Risk Per Share"] * position["Qty"]
-            for position in active_positions
-        )
-
-        risk_limit = (
-            capital
-            * max_portfolio_risk_pct
-            / 100
-        )
-        trade_risk_budget = (
-            capital * risk_pct / 100
-        )
-
-        if open_risk >= risk_limit or trade_risk_budget <= 0:
+        open_risk = sum(p["Risk Per Share"] * p["Qty"] for p in active)
+        risk_cap = equity * max(0.0, float(max_portfolio_risk_pct)) / 100
+        budget = min(equity * max(0.0, float(risk_pct)) / 100,
+                     max(0.0, risk_cap - open_risk))
+        qty = int(budget / candidate["Risk Per Share"]) if candidate["Risk Per Share"] > 0 else 0
+        if qty <= 0:
             continue
+        candidate["Qty"] = qty
+        active.append(candidate)
 
-        remaining_portfolio_risk = max(
-            risk_limit - open_risk,
-            0,
-        )
-
-        allocated_risk = min(
-            trade_risk_budget,
-            remaining_portfolio_risk,
-        )
-
-        quantity = int(
-            allocated_risk / candidate["Risk Per Share"]
-        )
-
-        if quantity <= 0:
-            continue
-
-        candidate["Qty"] = quantity
-        active_positions.append(candidate)
-
-    close_positions_through(
-        pd.Timestamp.max.tz_localize(IST)
-    )
-
-    if not completed_trades:
+    close_through(pd.Timestamp.max.tz_localize(IST))
+    if not completed:
         return {
-            "error": (
-                "Signals were found, but no trades passed "
-                "the portfolio risk limits."
-            )
+            "error": "Signals were found, but none passed the portfolio risk/position-size limits.",
+            "Signals Found": len(candidates),
+            "Starting Capital": starting_capital,
         }, pd.DataFrame(), equity_curve
 
-    trades_df = pd.DataFrame(
-        completed_trades
-    ).sort_values("Entry Time").reset_index(drop=True)
-
-    total_trades = len(trades_df)
-    wins = int(
-        (trades_df["Result"] == "WIN").sum()
-    )
-    win_rate = (
-        wins / total_trades * 100
-        if total_trades
-        else 0.0
-    )
-
-    gross_profit = float(
-        trades_df.loc[
-            trades_df["P&L"] > 0,
-            "P&L",
-        ].sum()
-    )
-    gross_loss = abs(float(
-        trades_df.loc[
-            trades_df["P&L"] < 0,
-            "P&L",
-        ].sum()
-    ))
-
-    if gross_loss > 0:
-        profit_factor = gross_profit / gross_loss
-    elif gross_profit > 0:
-        profit_factor = float("inf")
-    else:
-        profit_factor = 0.0
-
+    trades = pd.DataFrame(completed).sort_values("Entry Time").reset_index(drop=True)
+    wins = int((trades["Result"] == "WIN").sum())
+    gross_profit = float(trades.loc[trades["P&L"] > 0, "P&L"].sum())
+    gross_loss = abs(float(trades.loc[trades["P&L"] < 0, "P&L"].sum()))
+    pf = gross_profit / gross_loss if gross_loss else (float("inf") if gross_profit else 0.0)
     summary = {
-        "Strategy": strategy,
-        "Total Trades": total_trades,
-        "Win Rate": f"{win_rate:.1f}%",
-        "Average R": round(
-            float(trades_df["R"].mean()),
-            3,
-        ),
-        "Expectancy": round(
-            float(trades_df["P&L"].mean()),
-            2,
-        ),
-        "Total P&L": round(
-            float(trades_df["P&L"].sum()),
-            2,
-        ),
-        "Final Equity": round(capital, 2),
-        "Max Drawdown": f"{max_drawdown:.2f}%",
-        "Profit Factor": (
-            round(profit_factor, 2)
-            if profit_factor != float("inf")
-            else "Inf"
-        ),
+        "Strategy": strategy, "Total Trades": len(trades),
+        "Win Rate": f"{wins / len(trades) * 100:.1f}%",
+        "Average R": round(float(trades["R"].mean()), 3),
+        "Expectancy": round(float(trades["P&L"].mean()), 2),
+        "Total P&L": round(float(trades["P&L"].sum()), 2),
+        "Final Equity": round(equity, 2),
+        "Max Drawdown": f"{max_dd:.2f}%",
+        "Profit Factor": round(pf, 2) if math.isfinite(pf) else "Inf",
         "Starting Equity": starting_capital,
-        "Symbols Requested": len(symbols),
-        "Data Errors": len(errors),
+        "Symbols Requested": len(symbols), "Data Errors": len(errors),
+        "Data Error Samples": errors[:5],
+        "Signals Found": len(candidates),
+        "Backtest Sessions": selected_days_count,
     }
-
-    return summary, trades_df, equity_curve
+    return summary, trades, equity_curve
