@@ -9,6 +9,15 @@ import yfinance as yf
 IST = pytz.timezone("Asia/Kolkata")
 
 
+def is_early_session():
+    """True during the first ~45 minutes after market open (until 10:00 IST)."""
+    now = datetime.now(IST)
+    market_open = now.replace(hour=9, minute=15, second=0, microsecond=0)
+    early_cutoff = now.replace(hour=10, minute=0, second=0, microsecond=0)
+    return market_open <= now < early_cutoff
+
+
+
 def get_today_session(hist):
     if hist is None or hist.empty:
         return hist
@@ -46,7 +55,11 @@ def calculate_vwap(hist):
 
 
 def calculate_atr(hist, period=14):
-    if hist is None or len(hist) < period + 1:
+    if hist is None or len(hist) < 5:
+        return None
+    # Adaptive period: shorter early in the session
+    effective_period = min(period, max(5, len(hist) - 1))
+    if effective_period < 5:
         return None
 
     hist = hist.copy()
@@ -55,7 +68,7 @@ def calculate_atr(hist, period=14):
     low_close = (hist["Low"] - hist["Close"].shift()).abs()
 
     tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
-    atr = tr.rolling(period).mean().iloc[-1]
+    atr = tr.rolling(effective_period).mean().iloc[-1]
 
     if pd.isna(atr) or atr <= 0:
         return None
@@ -151,7 +164,7 @@ def calculate_relative_volume(today_hist, five_day_hist):
 
 
 def higher_timeframe_bias(hist_5m, direction):
-    if hist_5m is None or len(hist_5m) < 10:
+    if hist_5m is None or len(hist_5m) < 6:
         return False
 
     try:
@@ -167,7 +180,8 @@ def higher_timeframe_bias(hist_5m, direction):
             .dropna()
         )
 
-        if len(df15) < 5:
+        min_bars = 2 if is_early_session() else 5
+        if len(df15) < min_bars:
             return False
 
         ema9 = df15["Close"].ewm(span=9, adjust=False).mean()
@@ -356,8 +370,12 @@ def strategy_ema_crossover(hist):
     return None, None
 
 
-def validate_hist(hist):
-    if hist is None or hist.empty or len(hist) < 12:
+def validate_hist(hist, min_bars=None):
+    if hist is None or hist.empty:
+        return False
+    if min_bars is None:
+        min_bars = 4 if is_early_session() else 12
+    if len(hist) < min_bars:
         return False
     if hist[["Open", "High", "Low", "Close", "Volume"]].isna().any().any():
         return False
@@ -407,8 +425,10 @@ def scan_stocks(tickers, strategy="Trade Guru Confluence", min_change=1.5,
             above_vwap = ltp > vwap
             atr = calculate_atr(today_hist)
 
-            if atr is not None and abs(ltp - vwap) / atr > 1.8:
-                continue
+            if atr is not None:
+                max_distance = 2.5 if is_early_session() else 1.8
+                if abs(ltp - vwap) / atr > max_distance:
+                    continue
 
             or_high, or_low = get_opening_range(today_hist, 15)
             pdh, pdl = get_previous_day_levels(symbol)
@@ -521,11 +541,12 @@ def scan_stocks(tickers, strategy="Trade Guru Confluence", min_change=1.5,
                         direction = "SELL"
 
             elif strategy == "Previous Day High/Low Breakout":
+                vol_threshold = 1.2 if is_early_session() else 1.5
                 if pdh is not None and pdl is not None:
                     if (
                         ltp > pdh
                         and above_vwap
-                        and rel_vol > 1.5
+                        and rel_vol > vol_threshold
                         and higher_timeframe_bias(today_hist, "BUY")
                     ):
                         signal = "PDH Breakout"
@@ -533,7 +554,7 @@ def scan_stocks(tickers, strategy="Trade Guru Confluence", min_change=1.5,
                     elif (
                         ltp < pdl
                         and not above_vwap
-                        and rel_vol > 1.5
+                        and rel_vol > vol_threshold
                         and higher_timeframe_bias(today_hist, "SELL")
                     ):
                         signal = "PDL Breakout"
