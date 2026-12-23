@@ -662,13 +662,14 @@ if st.button("Run Backtest"):
             from backtester import backtest_strategy
 
             summary, trades_df, equity = backtest_strategy(
-                nifty500_tickers,
-                days=bt_days,
-                min_change=min_change,
-                stop_pct=1.2,
-                target_r=2.0,
-                risk_pct=risk_per_trade,
-            )
+    nifty500_tickers,
+    days=bt_days,
+    min_change=min_change,
+    stop_pct=1.2,
+    target_r=2.0,
+    risk_pct=risk_per_trade,
+    strategy=strategy,
+)
 
             if "error" in summary:
                 st.error(summary["error"])
