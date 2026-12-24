@@ -8,6 +8,35 @@ import yfinance as yf
 
 IST = pytz.timezone("Asia/Kolkata")
 
+# Strategy tags:
+# intraday = pure intraday only
+# swing    = pure swing only
+# hybrid   = can work in both modes
+STRATEGY_TAGS = {
+    "Trade Guru Confluence": "hybrid",
+    "Momentum + VWAP": "hybrid",
+    "ORB 15min": "intraday",
+    "ORB 30min + VWAP": "intraday",
+    "Previous Day High/Low Breakout": "intraday",
+    "Narrow CPR Breakout": "intraday",
+    "Gap & Go": "intraday",
+    "RSI Divergence + BB Squeeze": "hybrid",
+    "EMA Crossover (20/50)": "hybrid",
+    "Supertrend": "hybrid",
+    "MACD Crossover": "hybrid",
+    "Volume Breakout": "hybrid",
+    "Swing EMA Stack + Relative Strength": "swing",
+    "Swing Pullback to 20 EMA": "swing",
+}
+
+INTRADAY_STRATEGIES = [
+    s for s, tag in STRATEGY_TAGS.items() if tag in ("intraday", "hybrid")
+]
+SWING_STRATEGIES = [
+    s for s, tag in STRATEGY_TAGS.items() if tag in ("swing", "hybrid")
+]
+ALL_STRATEGIES = list(STRATEGY_TAGS.keys())
+
 
 def is_early_session():
     """True during the first ~45 minutes after market open (until 10:00 IST)."""
@@ -15,7 +44,6 @@ def is_early_session():
     market_open = now.replace(hour=9, minute=15, second=0, microsecond=0)
     early_cutoff = now.replace(hour=10, minute=0, second=0, microsecond=0)
     return market_open <= now < early_cutoff
-
 
 
 def get_today_session(hist):
@@ -57,7 +85,7 @@ def calculate_vwap(hist):
 def calculate_atr(hist, period=14):
     if hist is None or len(hist) < 5:
         return None
-    # Adaptive period: shorter early in the session
+
     effective_period = min(period, max(5, len(hist) - 1))
     if effective_period < 5:
         return None
@@ -86,8 +114,8 @@ def calculate_rsi(series, period=14):
     return rsi
 
 
-def get_opening_range(hist, minutes=15):
-    candles = max(1, minutes // 5)
+def get_opening_range(hist, minutes=15, bar_minutes=5):
+    candles = max(1, minutes // bar_minutes)
 
     if hist is None or len(hist) < candles:
         return None, None
@@ -157,7 +185,11 @@ def calculate_relative_volume(today_hist, five_day_hist):
 
     if not volumes:
         intraday_avg = today_hist["Volume"].mean()
-        return float(cumulative_today / (intraday_avg * elapsed)) if intraday_avg > 0 else 0.0
+        return (
+            float(cumulative_today / (intraday_avg * elapsed))
+            if intraday_avg > 0
+            else 0.0
+        )
 
     average = sum(volumes) / len(volumes)
     return float(cumulative_today / average) if average > 0 else 0.0
@@ -370,13 +402,19 @@ def strategy_ema_crossover(hist):
     return None, None
 
 
-def validate_hist(hist, min_bars=None):
+def validate_hist(hist, min_bars=None, interval="5m"):
     if hist is None or hist.empty:
         return False
+
     if min_bars is None:
-        min_bars = 4 if is_early_session() else 12
+        if interval == "15m":
+            min_bars = 2 if is_early_session() else 6
+        else:
+            min_bars = 4 if is_early_session() else 12
+
     if len(hist) < min_bars:
         return False
+
     if hist[["Open", "High", "Low", "Close", "Volume"]].isna().any().any():
         return False
     if (hist["Volume"].fillna(0) < 0).any():
@@ -384,10 +422,417 @@ def validate_hist(hist, min_bars=None):
     return True
 
 
+# ---------------------------------------------------------------------------
+# Daily swing helpers
+# ---------------------------------------------------------------------------
+
+def _prepare_daily_history(raw):
+    if raw is None or raw.empty:
+        return pd.DataFrame()
+
+    df = raw.copy()
+
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+
+    required = ["Open", "High", "Low", "Close", "Volume"]
+    if any(c not in df.columns for c in required):
+        return pd.DataFrame()
+
+    if df.index.tz is None:
+        df.index = df.index.tz_localize("UTC").tz_convert(IST)
+    else:
+        df.index = df.index.tz_convert(IST)
+
+    for col in required:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    df = df.dropna(subset=["Open", "High", "Low", "Close"])
+    df = df[(df["Close"] > 0) & (df["High"] >= df["Low"])]
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    df["Volume"] = df["Volume"].fillna(0).clip(lower=0)
+
+    # Drop an incomplete current daily candle during market hours.
+    now = datetime.now(IST)
+    market_close_time = datetime.strptime("15:30", "%H:%M").time()
+    if (
+        not df.empty
+        and df.index[-1].date() == now.date()
+        and now.time() < market_close_time
+    ):
+        df = df.iloc[:-1]
+
+    return df
+
+
+def _daily_atr(df, period=14):
+    if df is None or len(df) < 5:
+        return pd.Series(dtype=float)
+
+    high_low = df["High"] - df["Low"]
+    high_close = (df["High"] - df["Close"].shift()).abs()
+    low_close = (df["Low"] - df["Close"].shift()).abs()
+
+    tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
+    return tr.rolling(period, min_periods=max(3, period // 2)).mean()
+
+
+def _prepare_daily_features(df):
+    out = df.copy()
+    close = out["Close"].astype(float)
+
+    out["EMA20"] = close.ewm(span=20, adjust=False).mean()
+    out["EMA50"] = close.ewm(span=50, adjust=False).mean()
+    out["EMA200"] = close.ewm(span=200, adjust=False).mean()
+    out["ATR"] = _daily_atr(out, 14)
+    out["RSI"] = calculate_rsi(close, 14)
+
+    macd = (
+        close.ewm(span=12, adjust=False).mean()
+        - close.ewm(span=26, adjust=False).mean()
+    )
+    out["MACD"] = macd
+    out["MACD_Signal"] = macd.ewm(span=9, adjust=False).mean()
+
+    out["VolAvg20"] = out["Volume"].rolling(20, min_periods=5).mean()
+    out["High20"] = out["High"].rolling(20, min_periods=10).max().shift(1)
+    out["Low20"] = out["Low"].rolling(20, min_periods=10).min().shift(1)
+    out["Ret5"] = close.pct_change(5) * 100
+    out["Ret20"] = close.pct_change(20) * 100
+    out["SwingLow10"] = out["Low"].rolling(10, min_periods=5).min()
+    out["SwingHigh10"] = out["High"].rolling(10, min_periods=5).max()
+
+    mid = close.rolling(20, min_periods=10).mean()
+    sd = close.rolling(20, min_periods=10).std()
+    out["BB_Width"] = (4 * sd / mid).replace(
+        [float("inf"), float("-inf")], float("nan")
+    )
+    out["BB_Squeeze"] = (
+        out["BB_Width"]
+        < out["BB_Width"].rolling(20, min_periods=10).median() * 0.8
+    )
+
+    return out
+
+
+def get_nifty_20d_return():
+    try:
+        hist = yf.Ticker("^NSEI").history(period="2mo", interval="1d")
+        if hist is None or len(hist) < 21:
+            return 0.0
+        return float((hist["Close"].iloc[-1] / hist["Close"].iloc[-21] - 1) * 100)
+    except Exception:
+        return 0.0
+
+
+def calculate_swing_stop(df, entry, direction, atr_multiplier=1.8,
+                         structure_lookback=10):
+    row = df.iloc[-1]
+    atr = row.get("ATR")
+    if pd.isna(atr) or atr is None or atr <= 0:
+        atr = entry * 0.03
+
+    recent = df.tail(structure_lookback)
+
+    if direction == "BUY":
+        atr_stop = entry - float(atr) * atr_multiplier
+        structure = float(recent["Low"].min()) - float(atr) * 0.3
+        stop = min(atr_stop, structure)
+        stop = max(stop, entry * 0.92)  # max 8% swing risk
+        stop = min(stop, entry * 0.98)  # min 2% swing risk
+    else:
+        atr_stop = entry + float(atr) * atr_multiplier
+        structure = float(recent["High"].max()) + float(atr) * 0.3
+        stop = max(atr_stop, structure)
+        stop = min(stop, entry * 1.08)
+        stop = max(stop, entry * 1.02)
+
+    return round(float(stop), 2)
+
+
+def _evaluate_swing_strategy(df, strategy, min_change, nifty_ret, target_r):
+    if df is None or len(df) < 60:
+        return None
+
+    last = df.iloc[-1]
+    prev = df.iloc[-2] if len(df) >= 2 else last
+
+    if pd.isna(last["EMA20"]) or pd.isna(last["EMA50"]) or pd.isna(last["ATR"]):
+        return None
+
+    close = float(last["Close"])
+    open_ = float(last["Open"])
+    high = float(last["High"])
+    low = float(last["Low"])
+
+    ema20 = float(last["EMA20"])
+    ema50 = float(last["EMA50"])
+    ema200 = None if pd.isna(last["EMA200"]) else float(last["EMA200"])
+    atr = float(last["ATR"])
+
+    rsi = 50.0 if pd.isna(last["RSI"]) else float(last["RSI"])
+    macd = 0.0 if pd.isna(last["MACD"]) else float(last["MACD"])
+    macd_sig = (
+        0.0 if pd.isna(last["MACD_Signal"]) else float(last["MACD_Signal"])
+    )
+
+    volavg = 0.0 if pd.isna(last["VolAvg20"]) else float(last["VolAvg20"])
+    relvol = float(last["Volume"]) / volavg if volavg > 0 else 0.0
+
+    ret5 = 0.0 if pd.isna(last["Ret5"]) else float(last["Ret5"])
+    ret20 = 0.0 if pd.isna(last["Ret20"]) else float(last["Ret20"])
+    rs = ret20 - float(nifty_ret or 0.0)
+
+    direction = None
+    signal = None
+    score = None
+
+    if strategy == "Swing EMA Stack + Relative Strength":
+        if ema200 is not None:
+            if (
+                close > ema20 > ema50 > ema200
+                and rs > 0
+                and ret5 >= min_change
+                and rsi > 50
+                and relvol >= 1.1
+            ):
+                direction = "BUY"
+                signal = "EMA Stack + RS Long"
+                score = 8
+            elif (
+                close < ema20 < ema50 < ema200
+                and rs < 0
+                and ret5 <= -min_change
+                and rsi < 50
+                and relvol >= 1.1
+            ):
+                direction = "SELL"
+                signal = "EMA Stack + RS Short"
+                score = 8
+
+    elif strategy == "Swing Pullback to 20 EMA":
+        if ema200 is not None:
+            near_ema20_buy = low <= ema20 * 1.015 and close >= ema20 * 0.99
+            near_ema20_sell = high >= ema20 * 0.985 and close <= ema20 * 1.01
+
+            if (
+                close > ema20 > ema50 > ema200
+                and close > ema50
+                and near_ema20_buy
+                and close > open_
+                and rsi > 45
+                and rs > -0.5
+            ):
+                direction = "BUY"
+                signal = "20 EMA Pullback Long"
+                score = 7
+            elif (
+                close < ema20 < ema50 < ema200
+                and close < ema50
+                and near_ema20_sell
+                and close < open_
+                and rsi < 55
+                and rs < 0.5
+            ):
+                direction = "SELL"
+                signal = "20 EMA Pullback Short"
+                score = 7
+
+    elif strategy == "Trade Guru Confluence":
+        proposed = None
+        if ema200 is not None:
+            if close > ema20 > ema50 > ema200 and ret5 > 0:
+                proposed = "BUY"
+            elif close < ema20 < ema50 < ema200 and ret5 < 0:
+                proposed = "SELL"
+
+        if proposed:
+            sc = 0
+            if abs(ret5) >= min_change:
+                sc += 1
+            if relvol >= 1.5:
+                sc += 2
+            elif relvol >= 1.2:
+                sc += 1
+            if (proposed == "BUY" and rs > 0) or (
+                proposed == "SELL" and rs < 0
+            ):
+                sc += 2
+            if (proposed == "BUY" and rsi > 50) or (
+                proposed == "SELL" and rsi < 50
+            ):
+                sc += 1
+            if (proposed == "BUY" and macd > macd_sig) or (
+                proposed == "SELL" and macd < macd_sig
+            ):
+                sc += 1
+            if (
+                proposed == "BUY"
+                and not pd.isna(last["High20"])
+                and close > float(last["High20"])
+            ):
+                sc += 1
+            if (
+                proposed == "SELL"
+                and not pd.isna(last["Low20"])
+                and close < float(last["Low20"])
+            ):
+                sc += 1
+
+            if sc >= 6 and abs(ret5) >= min_change:
+                direction = proposed
+                signal = f"Daily Confluence ({sc}/9)"
+                score = sc
+
+    elif strategy == "Momentum + VWAP":
+        trend_up = ema200 is None or ema20 >= ema50
+        trend_down = ema200 is None or ema20 <= ema50
+        if (
+            ret5 >= min_change
+            and close > ema20
+            and trend_up
+            and relvol >= 1.3
+        ):
+            direction = "BUY"
+            signal = "Daily Momentum + 20 EMA Long"
+        elif (
+            ret5 <= -min_change
+            and close < ema20
+            and trend_down
+            and relvol >= 1.3
+        ):
+            direction = "SELL"
+            signal = "Daily Momentum + 20 EMA Short"
+
+    elif strategy == "RSI Divergence + BB Squeeze":
+        if len(df) >= 35:
+            squeeze = bool(last.get("BB_Squeeze", False))
+            prev_rsi = (
+                50.0 if pd.isna(prev["RSI"]) else float(prev["RSI"])
+            )
+            if squeeze:
+                if (
+                    close < float(prev["Close"])
+                    and rsi > prev_rsi
+                    and rsi < 45
+                    and (ema50 is None or close > ema50)
+                ):
+                    direction = "BUY"
+                    signal = "Daily RSI Bullish Divergence + BB Squeeze"
+                elif (
+                    close > float(prev["Close"])
+                    and rsi < prev_rsi
+                    and rsi > 55
+                    and (ema50 is None or close < ema50)
+                ):
+                    direction = "SELL"
+                    signal = "Daily RSI Bearish Divergence + BB Squeeze"
+
+    elif strategy == "EMA Crossover (20/50)":
+        prev_ema20 = (
+            float("nan")
+            if pd.isna(prev["EMA20"])
+            else float(prev["EMA20"])
+        )
+        prev_ema50 = (
+            float("nan")
+            if pd.isna(prev["EMA50"])
+            else float(prev["EMA50"])
+        )
+        if not pd.isna(prev_ema20) and not pd.isna(prev_ema50):
+            if (
+                prev_ema20 <= prev_ema50
+                and ema20 > ema50
+                and close > ema20
+            ):
+                direction = "BUY"
+                signal = "Daily EMA 20/50 Bullish Crossover"
+            elif (
+                prev_ema20 >= prev_ema50
+                and ema20 < ema50
+                and close < ema20
+            ):
+                direction = "SELL"
+                signal = "Daily EMA 20/50 Bearish Crossover"
+
+    elif strategy == "Supertrend":
+        if len(df) >= 2:
+            hl2 = (float(last["High"]) + float(last["Low"])) / 2
+            prev_hl2 = (float(prev["High"]) + float(prev["Low"])) / 2
+            prev_atr = (
+                atr if pd.isna(prev["ATR"]) else float(prev["ATR"])
+            )
+            upper = hl2 + 3 * atr
+            prev_upper = prev_hl2 + 3 * prev_atr
+            lower = hl2 - 3 * atr
+            prev_lower = prev_hl2 - 3 * prev_atr
+
+            if close > upper and float(prev["Close"]) <= prev_upper:
+                direction = "BUY"
+                signal = "Daily Supertrend Bullish Flip"
+            elif close < lower and float(prev["Close"]) >= prev_lower:
+                direction = "SELL"
+                signal = "Daily Supertrend Bearish Flip"
+
+    elif strategy == "MACD Crossover":
+        if len(df) >= 2 and not pd.isna(prev["MACD"]) and not pd.isna(prev["MACD_Signal"]):
+            prev_macd = float(prev["MACD"])
+            prev_sig = float(prev["MACD_Signal"])
+            if prev_macd <= prev_sig and macd > macd_sig:
+                direction = "BUY"
+                signal = "Daily MACD Bullish Crossover"
+            elif prev_macd >= prev_sig and macd < macd_sig:
+                direction = "SELL"
+                signal = "Daily MACD Bearish Crossover"
+
+    elif strategy == "Volume Breakout":
+        if relvol >= 1.8 and abs(ret5) >= min_change:
+            if ret5 > 0 and close > ema20:
+                direction = "BUY"
+                signal = "Daily Volume Breakout Long"
+            elif ret5 < 0 and close < ema20:
+                direction = "SELL"
+                signal = "Daily Volume Breakout Short"
+
+    if not direction or not signal:
+        return None
+
+    stop = calculate_swing_stop(df, close, direction)
+    target = calculate_target(close, stop, direction, target_r=float(target_r))
+
+    if target is None:
+        return None
+
+    risk = abs(close - stop)
+    if risk <= 0:
+        return None
+
+    return {
+        "Entry": round(close, 2),
+        "Stop Loss": stop,
+        "Target": target,
+        "Direction": direction,
+        "Signal": signal,
+        "Score": score,
+        "ATR": round(atr, 2),
+        "Rel Volume": round(relvol, 2),
+        "Change %": round(ret5, 2),
+        "RS": round(rs, 2),
+        "Risk Per Share": round(risk, 2),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Intraday scan
+# ---------------------------------------------------------------------------
+
 def scan_stocks(tickers, strategy="Trade Guru Confluence", min_change=1.5,
-                stop_pct=0.6):
+                stop_pct=0.6, interval="5m"):
+    if strategy not in INTRADAY_STRATEGIES:
+        return pd.DataFrame()
+
     candidates = []
-    max_tickers = len(tickers)
+    bar_minutes = 15 if interval == "15m" else 5
 
     for index, ticker in enumerate(tickers):
         try:
@@ -396,9 +841,10 @@ def scan_stocks(tickers, strategy="Trade Guru Confluence", min_change=1.5,
                 continue
 
             data = yf.Ticker(f"{symbol}.NS")
-            full_hist = data.history(period="5d", interval="5m")
+            period = "5d" if interval == "5m" else "10d"
+            full_hist = data.history(period=period, interval=interval)
 
-            if not validate_hist(full_hist):
+            if not validate_hist(full_hist, interval=interval):
                 continue
 
             if full_hist.index.tz is None:
@@ -407,7 +853,7 @@ def scan_stocks(tickers, strategy="Trade Guru Confluence", min_change=1.5,
                 full_hist = full_hist.tz_convert(IST)
 
             today_hist = get_today_session(full_hist)
-            if not validate_hist(today_hist):
+            if not validate_hist(today_hist, interval=interval):
                 continue
 
             ltp = float(today_hist["Close"].iloc[-1])
@@ -430,7 +876,9 @@ def scan_stocks(tickers, strategy="Trade Guru Confluence", min_change=1.5,
                 if abs(ltp - vwap) / atr > max_distance:
                     continue
 
-            or_high, or_low = get_opening_range(today_hist, 15)
+            or_high, or_low = get_opening_range(
+                today_hist, 15, bar_minutes
+            )
             pdh, pdl = get_previous_day_levels(symbol)
 
             signal = None
@@ -521,7 +969,9 @@ def scan_stocks(tickers, strategy="Trade Guru Confluence", min_change=1.5,
                         direction = "SELL"
 
             elif strategy == "ORB 30min + VWAP":
-                or_high, or_low = get_opening_range(today_hist, 30)
+                or_high, or_low = get_opening_range(
+                    today_hist, 30, bar_minutes
+                )
                 if or_high is not None and or_low is not None:
                     if (
                         ltp > or_high
@@ -585,7 +1035,9 @@ def scan_stocks(tickers, strategy="Trade Guru Confluence", min_change=1.5,
                 gap_pct = 0.0
                 if len(full_hist) >= 75:
                     previous_close = float(full_hist.iloc[-75]["Close"])
-                    gap_pct = (open_p - previous_close) / previous_close * 100
+                    gap_pct = (
+                        (open_p - previous_close) / previous_close * 100
+                    )
 
                 if abs(gap_pct) >= 0.5:
                     if (
@@ -691,8 +1143,11 @@ def scan_stocks(tickers, strategy="Trade Guru Confluence", min_change=1.5,
                     "Signal": signal,
                     "Direction": direction,
                     "Score": score if strategy == "Trade Guru Confluence" else None,
-                    "Stop Method": "ATR+Structure",
+                    "Stop Method": "ATR+Structure (Intraday)",
                     "Data Time": today_hist.index[-1].strftime("%Y-%m-%d %H:%M:%S"),
+                    "Mode": "Intraday",
+                    "Timeframe": interval,
+                    "Target R": 2.0,
                 })
 
             if (index + 1) % 25 == 0:
@@ -702,11 +1157,96 @@ def scan_stocks(tickers, strategy="Trade Guru Confluence", min_change=1.5,
             continue
 
     df = pd.DataFrame(candidates)
-
     if df.empty:
         return df
 
-    if "Score" in df.columns:
+    if "Score" in df.columns and df["Score"].notna().any():
+        df = df.sort_values(
+            by=["Score", "Rel Volume"],
+            ascending=[False, False],
+            kind="stable",
+        )
+    else:
+        df = df.sort_values(
+            by=["Rel Volume"],
+            ascending=[False],
+            kind="stable",
+        )
+
+    return df.reset_index(drop=True)
+
+
+# ---------------------------------------------------------------------------
+# Swing scan
+# ---------------------------------------------------------------------------
+
+def scan_swing_stocks(tickers, strategy="Swing EMA Stack + Relative Strength",
+                      min_change=2.0, target_r=2.5):
+    if strategy not in SWING_STRATEGIES:
+        return pd.DataFrame()
+
+    candidates = []
+    nifty_ret = get_nifty_20d_return()
+
+    for index, ticker in enumerate(tickers):
+        try:
+            symbol = str(ticker).replace(".NS", "").strip()
+            if not symbol:
+                continue
+
+            raw = yf.Ticker(f"{symbol}.NS").history(
+                period="2y",
+                interval="1d",
+                auto_adjust=True,
+                actions=False,
+            )
+            hist = _prepare_daily_history(raw)
+            if hist is None or len(hist) < 60:
+                continue
+
+            features = _prepare_daily_features(hist)
+            info = _evaluate_swing_strategy(
+                features,
+                strategy=strategy,
+                min_change=float(min_change),
+                nifty_ret=nifty_ret,
+                target_r=float(target_r),
+            )
+
+            if info is not None:
+                candidates.append({
+                    "Symbol": symbol,
+                    "LTP": info["Entry"],
+                    "Entry": info["Entry"],
+                    "Stop Loss": info["Stop Loss"],
+                    "Target": info["Target"],
+                    "Change %": info["Change %"],
+                    "Rel Volume": info["Rel Volume"],
+                    "VWAP": None,
+                    "ATR": info["ATR"],
+                    "Risk Per Share": info["Risk Per Share"],
+                    "Signal": info["Signal"],
+                    "Direction": info["Direction"],
+                    "Score": info["Score"],
+                    "Stop Method": "Daily ATR+Structure (2%-8%)",
+                    "Data Time": features.index[-1].strftime("%Y-%m-%d %H:%M:%S"),
+                    "Mode": "Swing",
+                    "Timeframe": "1d",
+                    "Target R": target_r,
+                    "RS vs Nifty": info.get("RS", 0.0),
+                })
+
+            if (index + 1) % 25 == 0:
+                time.sleep(1)
+
+        except Exception:
+            continue
+
+    df = pd.DataFrame(candidates)
+    if df.empty:
+        return df
+
+    if "Score" in df.columns and df["Score"].notna().any():
         df = df.sort_values(
             by=["Score", "Rel Volume"],
             ascending=[False, False],
