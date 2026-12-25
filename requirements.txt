@@ -2,11 +2,11 @@ streamlit
 pandas
 numpy
 kiteconnect>=5.0.1
-yfinance
 pytz
 streamlit-autorefresh
-plotly
 nse
-scipy
-nselib
-aynse
+scipy>=1.10
+plotly>=5.18
+nselib>=1.4
+aynse>=0.1
+yfinance>=0.2.30
