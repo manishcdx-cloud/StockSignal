@@ -6,3 +6,4 @@ yfinance
 pytz
 streamlit-autorefresh
 plotly
+nse
