@@ -1,7 +1,8 @@
 
 import streamlit as st
 import pandas as pd
-import yfinance as yf
+#import yfinance as yf
+import get_nse_option_chain from nse_data
 
 from datetime import datetime
 
@@ -11,12 +12,12 @@ from datetime import datetime
 # ---------------------------------------------------------
 
 st.set_page_config(
-    page_title="Yahoo Options Chain | StockSignal",
+    page_title="NSE Options Chain | StockSignal",
     page_icon="📊",
     layout="wide",
 )
 
-st.title("📊 Yahoo Finance Options Chain")
+st.title("📊 NSE Finance Options Chain")
 st.caption("Testing Yahoo Finance option-chain availability")
 
 
