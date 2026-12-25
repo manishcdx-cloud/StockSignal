@@ -7,3 +7,6 @@ pytz
 streamlit-autorefresh
 plotly
 nse
+scipy
+nselib
+aynse
