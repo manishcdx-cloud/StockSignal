@@ -559,3 +559,25 @@ st.caption(
     "No live option-chain data, execution, or guaranteed trading signals "
     "are provided."
 )
+
+if recommendation and recommendation["strategy"] != "NO TRADE":
+    st.subheader("Auto-Suggested Strikes (from NSE Chain)")
+    try:
+        calls, puts, expiries, spot, pcr, expiry = get_nse_option_chain(index)
+        st.caption(f"Using expiry: {expiry} | Spot: {spot:,.0f} | PCR: {pcr:.2f if pcr else 'N/A'}")
+
+        if "Bull Put" in recommendation["strategy"]:
+            suggestion = suggest_credit_spread(puts, spot, "PUT", otm_strikes=1, width=100)
+        elif "Bear Call" in recommendation["strategy"]:
+            suggestion = suggest_credit_spread(calls, spot, "CALL", otm_strikes=1, width=100)
+        else:
+            suggestion = None
+
+        if suggestion:
+            st.json(suggestion)
+            # You can also set session state so the calculator below is pre-filled
+            st.session_state["suggested"] = suggestion
+        else:
+            st.info("Could not generate suggestion with current chain data.")
+    except Exception as e:
+        st.warning(f"NSE chain suggestion failed: {e}")
