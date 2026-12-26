@@ -3,7 +3,7 @@ NSE options chain helper for StockSignal.
 Compatible with nse library v5+ (BennyThadikaran/NseIndiaApi).
 """
 
-from datetime import datetime, date
+from datetime import datetime
 from pathlib import Path
 from typing import Optional, Tuple, List
 
@@ -48,11 +48,10 @@ def get_nse_option_chain(
     nse_symbol = _symbol_to_nse(symbol)
 
     with NSE(download_folder=str(DOWNLOAD_DIR)) as nse:
-        # 1. Get available expiries
+        # Get available expiries
         try:
             expiry_strs = nse.get_futures_expiry(index=nse_symbol)
         except Exception:
-            # Fallback: try the other common name
             expiry_strs = nse.get_futures_expiry(
                 index="banknifty" if nse_symbol == "nifty" else "nifty"
             )
@@ -60,7 +59,7 @@ def get_nse_option_chain(
         if not expiry_strs:
             raise RuntimeError(f"No expiry dates returned for {nse_symbol}")
 
-        # 2. Choose expiry
+        # Choose expiry
         if expiry and expiry in expiry_strs:
             selected_expiry_str = expiry
         else:
@@ -70,7 +69,7 @@ def get_nse_option_chain(
             selected_expiry_str, "%d-%b-%Y"
         ).date()
 
-        # 3. Fetch compiled option chain (includes PCR, underlying, etc.)
+        # Fetch compiled option chain
         compiled = nse.compile_option_chain(
             symbol=nse_symbol,
             expiry_date=selected_date,
@@ -79,7 +78,7 @@ def get_nse_option_chain(
         underlying = float(compiled.get("underlying") or compiled.get("atm") or 0)
         pcr = compiled.get("pcr")
 
-        # 4. Build DataFrames from the chain dict
+        # Build DataFrames from the chain dict
         chain = compiled.get("chain") or {}
         calls_rows = []
         puts_rows = []
@@ -114,4 +113,19 @@ def get_nse_option_chain(
                 "impliedVolatility": pe.get("iv") or pe.get("impliedVolatility") or 0,
                 "totalTradedVolume": pe.get("volume") or pe.get("totalTradedVolume") or 0,
                 "bidPrice": pe.get("bid") or pe.get("bidPrice") or 0,
-                "askPrice": pe.get("ask") or pe.get("askPrice")
+                "askPrice": pe.get("ask") or pe.get("askPrice") or 0,
+                "optionType": "PE",
+                "underlyingValue": underlying,
+            })
+
+        calls_df = pd.DataFrame(calls_rows).sort_values("strikePrice").reset_index(drop=True)
+        puts_df = pd.DataFrame(puts_rows).sort_values("strikePrice").reset_index(drop=True)
+
+        return (
+            calls_df,
+            puts_df,
+            expiry_strs,
+            underlying,
+            float(pcr) if pcr is not None else None,
+            selected_expiry_str,
+        )
