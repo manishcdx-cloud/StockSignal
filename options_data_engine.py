@@ -1,417 +1,309 @@
 
-import streamlit as st
+"""
+StockSignal - Options Data Engine
+
+Fetches NSE option-chain data using nselib and aynse
+with fallback support.
+
+Normalized output:
+strike, call_ltp, put_ltp, call_oi, put_oi
+"""
+
 import pandas as pd
-import pytz
-from datetime import datetime
 
-from options_data_engine import (
-    SYMBOL_MAP,
-    get_expiry_dates,
-    fetch_option_chain,
-)
 
 # ==================================================
-# PAGE CONFIGURATION
+# SYMBOL CONFIGURATION
 # ==================================================
 
-st.set_page_config(
-    page_title="Options Data | StockSignal",
-    page_icon="📊",
-    layout="wide"
-)
+SYMBOL_MAP = {
+    "NIFTY": {
+        "nse": "NIFTY",
+        "yf": "^NSEI",
+        "instrument": "OPTIDX"
+    },
+    "BANKNIFTY": {
+        "nse": "BANKNIFTY",
+        "yf": "^NSEBANK",
+        "instrument": "OPTIDX"
+    },
+    "FINNIFTY": {
+        "nse": "FINNIFTY",
+        "yf": "NIFTY_FIN_SERVICE.NS",
+        "instrument": "OPTIDX"
+    },
+    "RELIANCE": {
+        "nse": "RELIANCE",
+        "yf": "RELIANCE.NS",
+        "instrument": "OPTSTK"
+    },
+    "TCS": {
+        "nse": "TCS",
+        "yf": "TCS.NS",
+        "instrument": "OPTSTK"
+    },
+    "INFY": {
+        "nse": "INFY",
+        "yf": "INFY.NS",
+        "instrument": "OPTSTK"
+    },
+    "HDFCBANK": {
+        "nse": "HDFCBANK",
+        "yf": "HDFCBANK.NS",
+        "instrument": "OPTSTK"
+    },
+    "ICICIBANK": {
+        "nse": "ICICIBANK",
+        "yf": "ICICIBANK.NS",
+        "instrument": "OPTSTK"
+    },
+    "SBIN": {
+        "nse": "SBIN",
+        "yf": "SBIN.NS",
+        "instrument": "OPTSTK"
+    },
+}
 
-IST = pytz.timezone("Asia/Kolkata")
-
-st.title("📊 Options Market Data")
-st.caption("Options Chain | Open Interest | Market Analytics")
 
 # ==================================================
-# HELPER FUNCTIONS
+# EXPIRY DATES
 # ==================================================
 
-def format_number(value):
+def get_expiry_dates(symbol="NIFTY"):
+    """
+    Returns available expiry dates.
+
+    Returns:
+        List of expiry date strings or empty list.
+    """
+
+    meta = SYMBOL_MAP.get(
+        symbol,
+        SYMBOL_MAP["NIFTY"]
+    )
+
     try:
-        return f"{float(value):,.0f}"
-    except (ValueError, TypeError):
-        return "N/A"
+        from nselib import derivatives
+
+        dates = derivatives.expiry_date_list(
+            symbol=meta["nse"],
+            instrument=meta["instrument"]
+        )
+
+        if dates:
+            return [str(date) for date in dates]
+
+    except Exception:
+        pass
+
+    return []
 
 
-def get_max_oi_strike(df, column):
-    valid_df = df.dropna(subset=[column])
+# ==================================================
+# DATA NORMALIZATION
+# ==================================================
 
-    if valid_df.empty:
+def _normalise(df):
+    """
+    Converts different provider column names
+    into a common option-chain schema.
+    """
+
+    if df is None:
         return None
 
-    row = valid_df.loc[valid_df[column].idxmax()]
-    return row["strike"]
+    if hasattr(df, "empty") and df.empty:
+        return None
 
+    rename = {
+        "Strike Price": "strike",
+        "Strike": "strike",
+        "strikePrice": "strike",
 
-# ==================================================
-# SIDEBAR
-# ==================================================
+        "CE LTP": "call_ltp",
+        "Call LTP": "call_ltp",
+        "CALL LTP": "call_ltp",
 
-st.sidebar.header("Market Settings")
+        "PE LTP": "put_ltp",
+        "Put LTP": "put_ltp",
+        "PUT LTP": "put_ltp",
 
-symbols = list(SYMBOL_MAP.keys())
+        "CE OI": "call_oi",
+        "Call OI": "call_oi",
+        "CALL OI": "call_oi",
 
-if not symbols:
-    st.error("No symbols are configured in options_data_engine.py")
-    st.stop()
+        "PE OI": "put_oi",
+        "Put OI": "put_oi",
+        "PUT OI": "put_oi",
+    }
 
-symbol = st.sidebar.selectbox(
-    "Select Underlying",
-    symbols,
-    index=0
-)
+    df = df.copy()
+    df = df.rename(columns=rename)
 
-if st.sidebar.button("🔄 Refresh Data", use_container_width=True):
-    st.cache_data.clear()
-    st.session_state.pop("options_data_result", None)
-    st.session_state.pop("options_data_symbol", None)
-    st.rerun()
+    required = [
+        "strike",
+        "call_ltp",
+        "put_ltp",
+        "call_oi",
+        "put_oi",
+    ]
 
-# ==================================================
-# EXPIRY SELECTION
-# ==================================================
+    if not all(column in df.columns for column in required):
+        return None
 
-st.subheader("1. Select Contract Expiry")
+    df = df[required].copy()
 
-try:
-    expiries = get_expiry_dates(symbol)
-
-    if expiries:
-        expiry = st.selectbox(
-            "Expiry Date",
-            expiries
-        )
-    else:
-        expiry = None
-        st.warning(
-            "Expiry dates are currently unavailable. "
-            "The backend will attempt to use its default expiry."
+    for column in required:
+        df[column] = pd.to_numeric(
+            df[column],
+            errors="coerce"
         )
 
-except Exception as e:
-    expiry = None
-    st.warning(f"Could not retrieve expiry dates: {e}")
+    df = df.dropna(
+        subset=["strike"]
+    )
 
-st.divider()
+    df = df.sort_values(
+        "strike"
+    ).reset_index(drop=True)
+
+    return df if not df.empty else None
+
 
 # ==================================================
-# FETCH OPTION CHAIN
+# NSELIB DATA SOURCE
 # ==================================================
 
-st.subheader("2. Fetch Options Chain")
+def _via_nselib(symbol, expiry=None):
+    """
+    Fetch option-chain data using nselib.
+    """
 
-if st.button(
-    "📥 Load Options Data",
-    type="primary",
-    use_container_width=True
-):
+    from nselib import derivatives
 
-    with st.spinner(f"Fetching {symbol} options data..."):
+    meta = SYMBOL_MAP.get(
+        symbol,
+        SYMBOL_MAP["NIFTY"]
+    )
 
-        try:
-            df = fetch_option_chain(
-                symbol=symbol,
-                expiry=expiry
+    # Current nselib API
+    try:
+        df = derivatives.option_price_volume_data(
+            symbol=meta["nse"],
+            instrument=meta["instrument"],
+            expiry_date=expiry or ""
+        )
+
+        result = _normalise(df)
+
+        if result is not None:
+            return result
+
+    except Exception:
+        pass
+
+    # Alternate / legacy API
+    try:
+        if hasattr(derivatives, "option_chain"):
+
+            df = derivatives.option_chain(
+                symbol=meta["nse"]
             )
 
-            if df is None or df.empty:
+            result = _normalise(df)
 
-                st.session_state.pop("options_data_result", None)
-                st.session_state.pop("options_data_symbol", None)
+            if result is not None:
+                return result
 
-                st.error("No options data received from the data providers.")
+    except Exception:
+        pass
 
-                st.info(
-                    "Possible reasons:\n"
-                    "- Data provider is temporarily unavailable.\n"
-                    "- NSE access is restricted.\n"
-                    "- Selected expiry is unavailable.\n"
-                    "- Provider response format has changed."
-                )
+    return None
 
-            else:
-
-                required_columns = [
-                    "strike",
-                    "call_ltp",
-                    "put_ltp",
-                    "call_oi",
-                    "put_oi",
-                ]
-
-                missing_columns = [
-                    col for col in required_columns
-                    if col not in df.columns
-                ]
-
-                if missing_columns:
-
-                    st.error(
-                        f"Required columns missing: {missing_columns}"
-                    )
-
-                    st.session_state.pop("options_data_result", None)
-                    st.session_state.pop("options_data_symbol", None)
-
-                else:
-
-                    df = df.copy()
-
-                    for col in required_columns:
-                        df[col] = pd.to_numeric(
-                            df[col],
-                            errors="coerce"
-                        )
-
-                    df = df.dropna(
-                        subset=["strike"]
-                    )
-
-                    df = df.sort_values(
-                        "strike"
-                    ).reset_index(drop=True)
-
-                    if df.empty:
-                        st.error("No valid option contracts found.")
-                        st.session_state.pop("options_data_result", None)
-                        st.session_state.pop("options_data_symbol", None)
-
-                    else:
-                        st.session_state["options_data_result"] = df
-                        st.session_state["options_data_symbol"] = symbol
-                        st.session_state["options_data_expiry"] = expiry
-
-                        st.success(
-                            f"Successfully loaded {len(df)} option contracts."
-                        )
-
-        except Exception as e:
-
-            st.error(f"Options data fetch failed: {e}")
 
 # ==================================================
-# DISPLAY LOADED DATA
+# AYNSE DATA SOURCE
 # ==================================================
 
-df = st.session_state.get("options_data_result")
+def _via_aynse(symbol, expiry=None):
+    """
+    Fetch option-chain data using aynse.
+    """
 
-loaded_symbol = st.session_state.get("options_data_symbol")
+    try:
+        import aynse
 
-if (
-    df is not None
-    and not df.empty
-    and loaded_symbol == symbol
-):
+    except ImportError:
+        return None
 
-    st.divider()
-
-    st.subheader("3. Market Overview")
-
-    total_call_oi = df["call_oi"].sum()
-    total_put_oi = df["put_oi"].sum()
-
-    total_call_volume = (
-        df["call_volume"].sum()
-        if "call_volume" in df.columns
-        else None
+    meta = SYMBOL_MAP.get(
+        symbol,
+        SYMBOL_MAP["NIFTY"]
     )
 
-    total_put_volume = (
-        df["put_volume"].sum()
-        if "put_volume" in df.columns
-        else None
-    )
+    for function_name in (
+        "get_option_chain",
+        "option_chain"
+    ):
 
-    col1, col2, col3 = st.columns(3)
+        if not hasattr(aynse, function_name):
+            continue
 
-    col1.metric(
-        "Total Contracts",
-        format_number(len(df))
-    )
-
-    col2.metric(
-        "Total Call OI",
-        format_number(total_call_oi)
-    )
-
-    col3.metric(
-        "Total Put OI",
-        format_number(total_put_oi)
-    )
-
-    # ==================================================
-    # OPTIONS ANALYTICS
-    # ==================================================
-
-    st.subheader("4. Options Analytics")
-
-    pcr = (
-        total_put_oi / total_call_oi
-        if total_call_oi > 0
-        else 0
-    )
-
-    max_call_strike = get_max_oi_strike(
-        df,
-        "call_oi"
-    )
-
-    max_put_strike = get_max_oi_strike(
-        df,
-        "put_oi"
-    )
-
-    col1, col2, col3 = st.columns(3)
-
-    col1.metric(
-        "Put Call Ratio (PCR)",
-        f"{pcr:.3f}"
-    )
-
-    col2.metric(
-        "Highest Call OI Strike",
-        format_number(max_call_strike)
-        if max_call_strike is not None
-        else "N/A"
-    )
-
-    col3.metric(
-        "Highest Put OI Strike",
-        format_number(max_put_strike)
-        if max_put_strike is not None
-        else "N/A"
-    )
-
-    # ==================================================
-    # OPEN INTEREST INTERPRETATION
-    # ==================================================
-
-    st.subheader("5. Open Interest Analysis")
-
-    if pcr > 1.2:
-        st.info(
-            "PCR is relatively high. Put Open Interest is greater "
-            "than Call Open Interest."
+        function = getattr(
+            aynse,
+            function_name
         )
 
-    elif 0 < pcr < 0.8:
-        st.info(
-            "PCR is relatively low. Call Open Interest is greater "
-            "than Put Open Interest."
-        )
+        try:
+            data = function(meta["nse"])
 
-    elif pcr > 0:
-        st.info(
-            "PCR is within a moderate range. "
-            "Confirm market direction using price action."
-        )
+            df = (
+                data
+                if isinstance(data, pd.DataFrame)
+                else pd.DataFrame(data)
+            )
 
-    else:
-        st.warning("PCR cannot be calculated from the available data.")
+            result = _normalise(df)
 
-    # ==================================================
-    # OPEN INTEREST CHART
-    # ==================================================
+            if result is not None:
+                return result
 
-    st.subheader("6. Open Interest Chart")
+        except Exception:
+            continue
 
-    chart_df = df.set_index("strike")[
-        ["call_oi", "put_oi"]
-    ]
+    return None
 
-    chart_df = chart_df.dropna(how="all")
-
-    if not chart_df.empty:
-        st.bar_chart(chart_df)
-    else:
-        st.info("Open Interest chart is unavailable.")
-
-    # ==================================================
-    # LTP CHART
-    # ==================================================
-
-    st.subheader("7. Option Premium Chart")
-
-    premium_df = df.set_index("strike")[
-        ["call_ltp", "put_ltp"]
-    ]
-
-    premium_df = premium_df.dropna(how="all")
-
-    if not premium_df.empty:
-        st.line_chart(premium_df)
-    else:
-        st.info("Option premium chart is unavailable.")
-
-    # ==================================================
-    # OPTION CHAIN TABLE
-    # ==================================================
-
-    st.subheader("8. Complete Option Chain")
-
-    display_df = df.copy()
-
-    display_df = display_df.rename(
-        columns={
-            "strike": "Strike Price",
-            "call_ltp": "Call LTP",
-            "put_ltp": "Put LTP",
-            "call_oi": "Call OI",
-            "put_oi": "Put OI",
-            "call_volume": "Call Volume",
-            "put_volume": "Put Volume",
-        }
-    )
-
-    st.dataframe(
-        display_df,
-        use_container_width=True,
-        hide_index=True
-    )
-
-    # ==================================================
-    # DOWNLOAD CSV
-    # ==================================================
-
-    st.subheader("9. Download Data")
-
-    csv_data = df.to_csv(index=False).encode("utf-8")
-
-    st.download_button(
-        label="⬇️ Download Options Chain CSV",
-        data=csv_data,
-        file_name=f"{symbol}_options_chain.csv",
-        mime="text/csv",
-        use_container_width=True
-    )
-
-    st.caption(
-        f"Underlying: {symbol} | "
-        f"Expiry: {st.session_state.get('options_data_expiry') or 'Default'}"
-    )
-
-else:
-
-    st.info(
-        "Select an underlying and expiry, then click "
-        "'Load Options Data' to retrieve the option chain."
-    )
 
 # ==================================================
-# FOOTER
+# MAIN OPTION CHAIN FUNCTION
 # ==================================================
 
-st.divider()
+def fetch_option_chain(symbol="NIFTY", expiry=None):
+    """
+    Attempts data sources in sequence:
 
-st.caption(
-    "Last page refresh: "
-    f"{datetime.now(IST).strftime('%d-%m-%Y %H:%M:%S')} IST"
-)
+    1. nselib
+    2. aynse
 
-st.caption(
-    "StockSignal | Market data is for research and educational purposes. "
-    "Verify data accuracy before making trading decisions."
-)
+    Returns:
+        Normalized pandas DataFrame or None.
+    """
+
+    for function in (
+        _via_nselib,
+        _via_aynse
+    ):
+
+        try:
+            df = function(
+                symbol,
+                expiry
+            )
+
+            if df is not None and not df.empty:
+                return df
+
+        except Exception:
+            continue
+
+    return None
