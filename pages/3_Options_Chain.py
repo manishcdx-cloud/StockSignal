@@ -2,8 +2,7 @@
 import streamlit as st
 import pandas as pd
 #import yfinance as yf
-import get_nse_option_chain from nse_data
-
+from nse_data import get_nse_option_chain
 from datetime import datetime
 
 
