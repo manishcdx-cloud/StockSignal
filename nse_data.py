@@ -1,10 +1,14 @@
-"""NSE options chain helper using the unofficial nse library."""
 
-from datetime import datetime
+"""
+NSE options chain helper for StockSignal.
+Uses the NSE Python library with an explicit download directory.
+"""
+
+from pathlib import Path
 from typing import Optional
 
 import pandas as pd
-import streamlit as st   # ← this line was missing
+import streamlit as st
 
 try:
     from nse import NSE
@@ -12,40 +16,103 @@ except ImportError:
     NSE = None
 
 
+# Persistent directory for NSE downloads and cookies.
+DOWNLOAD_DIR = Path("/tmp/stocksignal_nse")
+DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+
 @st.cache_data(ttl=60, show_spinner=False)
-def get_nse_option_chain(symbol: str, expiry: Optional[str] = None):
+def get_nse_option_chain(
+    symbol: str,
+    expiry: Optional[str] = None
+):
     """
     Fetch option chain for NIFTY or BANKNIFTY.
-    symbol: "NIFTY" or "BANKNIFTY"
-    Returns (calls_df, puts_df, expiries, underlying_price, pcr, selected_expiry)
+
+    Returns:
+        calls_df, puts_df, expiries,
+        underlying_price, pcr, selected_expiry
     """
+
     if NSE is None:
-        raise RuntimeError("Install the 'nse' package: pip install nse")
+        raise RuntimeError(
+            "NSE package is not installed. "
+            "Install it using pip install nse."
+        )
 
-    with NSE() as nse:
-        # Normalize symbol
-        sym = "NIFTY" if "NIFTY" in symbol.upper() and "BANK" not in symbol.upper() else "BANKNIFTY"
+    sym = (
+        "BANKNIFTY"
+        if "BANK" in symbol.upper()
+        else "NIFTY"
+    )
 
-        # Get expiries
+    with NSE(download_folder=str(DOWNLOAD_DIR)) as nse:
+
+        # Get available expiry dates
         expiries = nse.options.expiry_dates(sym)
+
         if not expiries:
-            raise RuntimeError("No expiries returned from NSE")
+            raise RuntimeError(
+                f"No expiry dates returned for {sym}."
+            )
 
         selected_expiry = expiry or expiries[0]
 
-        # Fetch chain
-        chain_df, _, underlying = nse.options.option_chain(sym, expiry_date=selected_expiry)
+        # Fetch option chain
+        chain_df, _, underlying = (
+            nse.options.option_chain(
+                sym,
+                expiry_date=selected_expiry
+            )
+        )
 
         if chain_df is None or chain_df.empty:
-            raise RuntimeError("Empty option chain")
+            raise RuntimeError(
+                "NSE returned an empty option chain."
+            )
 
-        # Separate calls & puts
-        calls = chain_df[chain_df["optionType"] == "CE"].copy()
-        puts = chain_df[chain_df["optionType"] == "PE"].copy()
+        if "optionType" not in chain_df.columns:
+            raise RuntimeError(
+                "Unexpected NSE response: optionType missing."
+            )
 
-        # PCR
-        call_oi = calls["openInterest"].sum() if "openInterest" in calls.columns else 0
-        put_oi = puts["openInterest"].sum() if "openInterest" in puts.columns else 0
-        pcr = put_oi / call_oi if call_oi > 0 else None
+        calls = chain_df[
+            chain_df["optionType"] == "CE"
+        ].copy()
 
-        return calls, puts, expiries, float(underlying), pcr, selected_expiry
+        puts = chain_df[
+            chain_df["optionType"] == "PE"
+        ].copy()
+
+        call_oi = (
+            pd.to_numeric(
+                calls["openInterest"],
+                errors="coerce"
+            ).fillna(0).sum()
+            if "openInterest" in calls.columns
+            else 0
+        )
+
+        put_oi = (
+            pd.to_numeric(
+                puts["openInterest"],
+                errors="coerce"
+            ).fillna(0).sum()
+            if "openInterest" in puts.columns
+            else 0
+        )
+
+        pcr = (
+            float(put_oi / call_oi)
+            if call_oi > 0
+            else None
+        )
+
+        return (
+            calls,
+            puts,
+            expiries,
+            float(underlying),
+            pcr,
+            selected_expiry
+        )
