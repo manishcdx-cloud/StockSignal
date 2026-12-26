@@ -1,8 +1,7 @@
-
 import streamlit as st
 import pandas as pd
-#import yfinance as yf
-from nse_data import get_nse_option_chain
+import yfinance as yf
+from nse_data import get_nse_option_chain   # remove this line if unused
 from datetime import datetime
 
 
@@ -417,21 +416,11 @@ st.divider()
 
 st.header("6. Export Data")
 
-csv_data = combined.to_csv(
-    index=False
-).encode("utf-8")
+csv_data = combined.to_csv(index=False).encode("utf-8")
 
 st.download_button(
     label="Download Option Chain CSV",
     data=csv_data,
-    file_name=(
-        f"{selected_index.replace(' ', '_')}_"
-        f"{selected_expiry}_options.csv"
-    ),
+    file_name=f"{selected_index}_{selected_expiry}_option_chain.csv",
     mime="text/csv",
-)
-
-st.caption(
-    "Research and testing only. Do not use unverified or delayed "
-    "data to generate live trading instructions."
 )
