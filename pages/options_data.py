@@ -1,126 +1,178 @@
-"""
-options_data.py
-NSE option-chain fetcher with multi-source fallback.
-Normalised schema: strike, call_ltp, put_ltp, call_oi, put_oi.
-Never raises — returns None on failure.
-"""
+
+import streamlit as st
 import pandas as pd
-import numpy as np
+from datetime import datetime
+import pytz
 
-SYMBOL_MAP = {
-    "NIFTY":     {"nse": "NIFTY",     "yf": "^NSEI",                 "instrument": "OPTIDX"},
-    "BANKNIFTY": {"nse": "BANKNIFTY", "yf": "^NSEBANK",              "instrument": "OPTIDX"},
-    "FINNIFTY":  {"nse": "FINNIFTY",  "yf": "NIFTY_FIN_SERVICE.NS",  "instrument": "OPTIDX"},
-    "RELIANCE":  {"nse": "RELIANCE",  "yf": "RELIANCE.NS",           "instrument": "OPTSTK"},
-    "TCS":       {"nse": "TCS",       "yf": "TCS.NS",                "instrument": "OPTSTK"},
-    "INFY":      {"nse": "INFY",      "yf": "INFY.NS",               "instrument": "OPTSTK"},
-    "HDFCBANK":  {"nse": "HDFCBANK",  "yf": "HDFCBANK.NS",           "instrument": "OPTSTK"},
-    "ICICIBANK": {"nse": "ICICIBANK", "yf": "ICICIBANK.NS",          "instrument": "OPTSTK"},
-    "SBIN":      {"nse": "SBIN",      "yf": "SBIN.NS",               "instrument": "OPTSTK"},
-}
+from options_data import (
+    SYMBOL_MAP,
+    get_expiry_dates,
+    fetch_option_chain,
+)
 
+st.set_page_config(
+    page_title="Options Data | StockSignal",
+    page_icon="📊",
+    layout="wide"
+)
 
-def get_expiry_dates(symbol="NIFTY"):
-    """Returns list of expiry date strings (DD-MM-YYYY) or []."""
-    meta = SYMBOL_MAP.get(symbol, SYMBOL_MAP["NIFTY"])
-    try:
-        from nselib import derivatives
-        dates = derivatives.expiry_date_list(
-            symbol=meta["nse"], instrument=meta["instrument"]
-        )
-        if dates:
-            return [str(d) for d in dates]
-    except Exception:
-        pass
-    return []
+st.title("📊 Options Market Data")
+st.caption("NSE options data dashboard")
 
+IST = pytz.timezone("Asia/Kolkata")
 
-def _normalise(df):
-    """Map whatever column names the source used -> our schema."""
-    if df is None or (hasattr(df, "empty") and df.empty):
-        return None
+# Sidebar
+st.sidebar.header("Settings")
 
-    rename = {
-        "Strike Price": "strike", "Strike": "strike", "strikePrice": "strike",
-        "CE LTP": "call_ltp", "Call LTP": "call_ltp", "CALL LTP": "call_ltp",
-        "PE LTP": "put_ltp",  "Put LTP": "put_ltp",  "PUT LTP": "put_ltp",
-        "CE OI": "call_oi",   "Call OI": "call_oi",  "CALL OI": "call_oi",
-        "PE OI": "put_oi",    "Put OI": "put_oi",    "PUT OI": "put_oi",
-    }
-    df = df.rename(columns=rename)
+symbol = st.sidebar.selectbox(
+    "Select Symbol",
+    list(SYMBOL_MAP.keys()),
+    index=0
+)
 
-    required = ["strike", "call_ltp", "put_ltp", "call_oi", "put_oi"]
-    if not all(c in df.columns for c in required):
-        return None
+if st.sidebar.button("Refresh Data"):
+    st.cache_data.clear()
+    st.rerun()
 
-    df = df[required].copy()
-    for c in required:
-        df[c] = pd.to_numeric(df[c], errors="coerce")
-    df = df.dropna(subset=["strike"]).sort_values("strike").reset_index(drop=True)
-    return df if not df.empty else None
+# Expiry selection
+st.subheader("1. Contract Expiry")
 
+expiries = get_expiry_dates(symbol)
 
-def _via_nselib(symbol, expiry=None):
-    from nselib import derivatives
-    meta = SYMBOL_MAP.get(symbol, SYMBOL_MAP["NIFTY"])
-    # Try the current nselib API (varies by version)
-    try:
-        df = derivatives.option_price_volume_data(
-            symbol=meta["nse"],
-            instrument=meta["instrument"],
-            expiry_date=expiry or "",
-        )
-        result = _normalise(df)
-        if result is not None:
-            return result
-    except Exception:
-        pass
+if expiries:
+    expiry = st.selectbox(
+        "Select Expiry",
+        expiries
+    )
+else:
+    expiry = None
+    st.warning(
+        "Expiry dates could not be retrieved. "
+        "Trying the default available contract."
+    )
 
-    # Legacy / alternate API
-    try:
-        if hasattr(derivatives, "option_chain"):
-            df = derivatives.option_chain(symbol=meta["nse"])
-            result = _normalise(df)
-            if result is not None:
-                return result
-    except Exception:
-        pass
+# Fetch option chain
+st.divider()
+st.subheader("2. Options Chain")
 
-    return None
+if st.button("Load Options Data", type="primary"):
 
+    with st.spinner("Fetching options data..."):
 
-def _via_aynse(symbol, expiry=None):
-    try:
-        import aynse
-    except ImportError:
-        return None
-
-    meta = SYMBOL_MAP.get(symbol, SYMBOL_MAP["NIFTY"])
-    for fn_name in ("get_option_chain", "option_chain"):
-        if not hasattr(aynse, fn_name):
-            continue
-        fn = getattr(aynse, fn_name)
         try:
-            data = fn(meta["nse"])
-            df = pd.DataFrame(data) if not isinstance(data, pd.DataFrame) else data
-            result = _normalise(df)
-            if result is not None:
-                return result
-        except Exception:
-            continue
-    return None
+            df = fetch_option_chain(
+                symbol=symbol,
+                expiry=expiry
+            )
 
+            if df is None or df.empty:
 
-def fetch_option_chain(symbol="NIFTY", expiry=None):
-    """
-    Attempts nselib -> aynse. Returns normalised DataFrame or None.
-    Never raises.
-    """
-    for fn in (_via_nselib, _via_aynse):
-        try:
-            df = fn(symbol, expiry)
-            if df is not None and not df.empty:
-                return df
-        except Exception:
-            continue
-    return None
+                st.error(
+                    "No options data received from the data providers."
+                )
+
+                st.info(
+                    "Possible reasons: NSE access restrictions, "
+                    "provider downtime, or unsupported response format."
+                )
+
+            else:
+
+                st.session_state["options_data_result"] = df
+                st.session_state["options_data_symbol"] = symbol
+
+        except Exception as e:
+            st.error(f"Data fetch failed: {e}")
+
+# Display previously fetched data
+df = st.session_state.get("options_data_result")
+
+if (
+    df is not None
+    and st.session_state.get("options_data_symbol") == symbol
+):
+
+    st.success(f"Loaded {len(df)} option contracts")
+
+    col1, col2, col3 = st.columns(3)
+
+    col1.metric("Total Contracts", len(df))
+
+    col2.metric(
+        "Call OI",
+        f"{df['call_oi'].sum():,.0f}"
+    )
+
+    col3.metric(
+        "Put OI",
+        f"{df['put_oi'].sum():,.0f}"
+    )
+
+    st.subheader("3. Option Chain Data")
+
+    st.dataframe(
+        df,
+        use_container_width=True,
+        hide_index=True
+    )
+
+    st.subheader("4. Options Analytics")
+
+    total_call_oi = df["call_oi"].sum()
+    total_put_oi = df["put_oi"].sum()
+
+    pcr = (
+        total_put_oi / total_call_oi
+        if total_call_oi > 0 else 0
+    )
+
+    c1, c2 = st.columns(2)
+
+    c1.metric("Put Call Ratio", f"{pcr:.3f}")
+
+    max_call_oi = df.loc[
+        df["call_oi"].idxmax(), "strike"
+    ]
+
+    max_put_oi = df.loc[
+        df["put_oi"].idxmax(), "strike"
+    ]
+
+    c2.metric("Highest OI Strike (Call)", max_call_oi)
+
+    st.write(
+        f"**Highest OI Strike (Put):** {max_put_oi}"
+    )
+
+    st.subheader("5. Open Interest Chart")
+
+    chart_df = df.set_index("strike")[
+        ["call_oi", "put_oi"]
+    ]
+
+    st.bar_chart(chart_df)
+
+    st.download_button(
+        "Download Options Data CSV",
+        df.to_csv(index=False),
+        file_name=f"{symbol}_options_data.csv",
+        mime="text/csv"
+    )
+
+else:
+    st.info(
+        "Select a symbol and click Load Options Data "
+        "to retrieve the option chain."
+    )
+
+st.divider()
+
+st.caption(
+    f"Last page refresh: "
+    f"{datetime.now(IST).strftime('%d-%m-%Y %H:%M:%S')} IST"
+)
+
+st.caption(
+    "Data is for research purposes. "
+    "Verify market data before making trading decisions."
+)
