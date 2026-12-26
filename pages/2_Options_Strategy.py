@@ -21,7 +21,142 @@ st.set_page_config(
 )
 
 st.title("📊 Options Strategy Analyzer")
-st.caption("Market regime analysis and defined-risk payoff calculator")
+st.caption("Market regime analysis with automatic option-chain integration")
+
+
+# ---------------------------------------------------------
+# HELPERS
+# ---------------------------------------------------------
+
+def get_strike_step(calls, puts):
+    strikes = sorted(
+        set(
+            pd.to_numeric(calls["strikePrice"], errors="coerce").dropna()
+            .tolist()
+            + pd.to_numeric(puts["strikePrice"], errors="coerce").dropna()
+            .tolist()
+        )
+    )
+
+    differences = [
+        b - a for a, b in zip(strikes, strikes[1:]) if b > a
+    ]
+
+    return float(pd.Series(differences).median()) if differences else 100.0
+
+
+def get_option_row(df, strike):
+    rows = df[
+        pd.to_numeric(df["strikePrice"], errors="coerce") == float(strike)
+    ]
+
+    if rows.empty:
+        return None
+
+    return rows.iloc[0]
+
+
+def prepare_iron_condor(calls, puts, spot):
+    """
+    Automatically selects:
+    - Short put below spot
+    - Long put one strike lower
+    - Short call above spot
+    - Long call one strike higher
+
+    Premiums are taken from the fetched option chain.
+    """
+
+    step = get_strike_step(calls, puts)
+
+    all_strikes = sorted(
+        set(
+            pd.to_numeric(calls["strikePrice"], errors="coerce").dropna()
+            .tolist()
+            + pd.to_numeric(puts["strikePrice"], errors="coerce").dropna()
+            .tolist()
+        )
+    )
+
+    lower = [x for x in all_strikes if x < spot]
+    upper = [x for x in all_strikes if x > spot]
+
+    if len(lower) < 2 or len(upper) < 2:
+        raise ValueError("Not enough strikes available around spot price.")
+
+    short_put = max(lower)
+    long_put = max([x for x in lower if x < short_put])
+
+    short_call = min(upper)
+    long_call = min([x for x in upper if x > short_call])
+
+    sp = get_option_row(puts, short_put)
+    lp = get_option_row(puts, long_put)
+    sc = get_option_row(calls, short_call)
+    lc = get_option_row(calls, long_call)
+
+    if any(x is None for x in [sp, lp, sc, lc]):
+        raise ValueError("Unable to find all four option contracts.")
+
+    short_put_premium = float(sp["lastPrice"])
+    long_put_premium = float(lp["lastPrice"])
+    short_call_premium = float(sc["lastPrice"])
+    long_call_premium = float(lc["lastPrice"])
+
+    if min(
+        short_put_premium,
+        long_put_premium,
+        short_call_premium,
+        long_call_premium,
+    ) <= 0:
+        raise ValueError("One or more option premiums are unavailable or zero.")
+
+    put_credit = short_put_premium - long_put_premium
+    call_credit = short_call_premium - long_call_premium
+
+    if put_credit <= 0 or call_credit <= 0:
+        raise ValueError(
+            "The selected protective-wing structure has non-positive net credit. "
+            "Please review the strikes or refresh the option chain."
+        )
+
+    return {
+        "short_put": short_put,
+        "long_put": long_put,
+        "short_call": short_call,
+        "long_call": long_call,
+        "short_put_premium": short_put_premium,
+        "long_put_premium": long_put_premium,
+        "short_call_premium": short_call_premium,
+        "long_call_premium": long_call_premium,
+        "put_credit": put_credit,
+        "call_credit": call_credit,
+        "put_width": short_put - long_put,
+        "call_width": long_call - short_call,
+        "strike_step": step,
+    }
+
+
+def calculate_iron_condor_curve(
+    prices,
+    short_put,
+    long_put,
+    short_call,
+    long_call,
+    put_credit,
+    call_credit,
+    quantity,
+):
+    pnl = (
+        put_credit
+        + call_credit
+        - np.maximum(short_put - prices, 0)
+        + np.maximum(long_put - prices, 0)
+        - np.maximum(prices - short_call, 0)
+        + np.maximum(prices - long_call, 0)
+    ) * quantity
+
+    return pnl
 
 
 # ---------------------------------------------------------
@@ -30,41 +165,147 @@ st.caption("Market regime analysis and defined-risk payoff calculator")
 
 with st.sidebar:
     st.header("Settings")
-    index = st.selectbox("Index", ["NIFTY", "BANK NIFTY"])
 
-    st.divider()
+    index = st.selectbox(
+        "Underlying",
+        ["NIFTY", "BANK NIFTY"],
+        key="selected_index",
+    )
+
+    lot_size = st.number_input(
+        "Lot Size",
+        min_value=1,
+        value=65,
+        step=1,
+        key="lot_size",
+    )
+
+    lots = st.number_input(
+        "Number of Lots",
+        min_value=1,
+        value=1,
+        step=1,
+        key="number_of_lots",
+    )
+
     st.caption("Market data: Yahoo Finance and NSE")
 
 
 # ---------------------------------------------------------
-# 1. MARKET REGIME
+# 1. MARKET REGIME ANALYSIS
 # ---------------------------------------------------------
 
 st.header("1. Market Regime Analysis")
 
 if st.button("Analyse Market", type="primary"):
+
+    # Clear previous analysis and payoff data.
+    for key in [
+        "market_snapshot",
+        "market_recommendation",
+        "option_chain_data",
+        "iron_condor_data",
+        "strategy_result",
+        "payoff_prices",
+        "payoff_pnl",
+    ]:
+        st.session_state.pop(key, None)
+
     try:
         with st.spinner("Analysing market..."):
             snapshot = analyse_market(index)
+            recommendation = recommend_strategy(snapshot)
 
-        col1, col2, col3, col4 = st.columns(4)
+        st.session_state["market_snapshot"] = snapshot
+        st.session_state["market_recommendation"] = recommendation
 
-        col1.metric("Last Price", f"{snapshot.last:,.2f}")
-        col2.metric("Market Bias", snapshot.bias)
-        col3.metric("Market Regime", snapshot.regime)
-        col4.metric("RSI", f"{snapshot.rsi:.1f}")
+        # Automatically load option chain when an Iron Condor
+        # is recommended.
+        if recommendation["strategy"] == "Iron Condor":
 
-        st.info(snapshot.rationale)
+            with st.spinner(
+                "Iron Condor recommended. Automatically fetching NSE option chain..."
+            ):
+                (
+                    calls,
+                    puts,
+                    expiries,
+                    chain_spot,
+                    pcr,
+                    expiry,
+                ) = get_nse_option_chain(index)
 
-        recommendation = recommend_strategy(snapshot)
+                if calls.empty or puts.empty:
+                    raise ValueError("NSE returned an empty option chain.")
 
-        st.subheader("Strategy Assessment")
-        st.write(f"**{recommendation['strategy']}**")
-        st.write(recommendation.get("structure", ""))
-        st.caption(recommendation.get("reason", ""))
+                st.session_state["option_chain_data"] = {
+                    "calls": calls,
+                    "puts": puts,
+                    "expiries": expiries,
+                    "spot": chain_spot,
+                    "pcr": pcr,
+                    "expiry": expiry,
+                }
+
+                ic_data = prepare_iron_condor(
+                    calls,
+                    puts,
+                    chain_spot,
+                )
+
+                st.session_state["iron_condor_data"] = ic_data
+
+                # Populate Section 3 with live option-chain values.
+                for key, value in ic_data.items():
+                    st.session_state[f"ic_{key}"] = value
+
+                st.session_state["ic_ready"] = True
 
     except Exception as error:
-        st.error(f"Market analysis failed: {error}")
+        st.session_state["analysis_error"] = str(error)
+
+
+# ---------------------------------------------------------
+# DISPLAY MARKET ASSESSMENT
+# ---------------------------------------------------------
+
+if "market_snapshot" in st.session_state:
+
+    snapshot = st.session_state["market_snapshot"]
+    recommendation = st.session_state["market_recommendation"]
+
+    col1, col2, col3, col4 = st.columns(4)
+
+    col1.metric("Last Price", f"{snapshot.last:,.2f}")
+    col2.metric("Market Bias", snapshot.bias)
+    col3.metric("Market Regime", snapshot.regime)
+    col4.metric("RSI", f"{snapshot.rsi:.1f}")
+
+    st.info(snapshot.rationale)
+
+    st.subheader("Strategy Assessment")
+
+    st.write(f"**{recommendation['strategy']}**")
+    st.write(recommendation.get("structure", ""))
+    st.caption(recommendation.get("reason", ""))
+
+    if recommendation["strategy"] == "Iron Condor":
+        st.success(
+            "Iron Condor selected. Sections 2 and 3 have been "
+            "automatically populated from the NSE option chain."
+        )
+
+    elif recommendation["strategy"] == "NO TRADE":
+        st.warning(
+            "No clear market setup. Avoid forcing a strategy."
+        )
+
+
+if "analysis_error" in st.session_state:
+    st.error(
+        "Market analysis or automatic option-chain loading failed: "
+        + st.session_state["analysis_error"]
+    )
 
 
 # ---------------------------------------------------------
@@ -72,47 +313,73 @@ if st.button("Analyse Market", type="primary"):
 # ---------------------------------------------------------
 
 st.divider()
-st.header("2. Quick Option Chain")
+st.header("2. NSE Option Chain")
 
-if st.button("Load NSE Option Chain"):
-    try:
-        with st.spinner("Fetching option chain..."):
-            (
-                calls,
-                puts,
-                expiries,
-                spot_price,
-                pcr,
-                expiry,
-            ) = get_nse_option_chain(index)
+if "option_chain_data" in st.session_state:
 
-        col1, col2, col3 = st.columns(3)
+    chain = st.session_state["option_chain_data"]
 
-        col1.metric("Spot Price", f"{spot_price:,.2f}")
-        col2.metric(
-            "PCR (OI)",
-            f"{pcr:.3f}" if pcr is not None else "N/A"
+    col1, col2, col3 = st.columns(3)
+
+    col1.metric("Spot Price", f"{chain['spot']:,.2f}")
+    col2.metric(
+        "PCR (OI)",
+        f"{chain['pcr']:.3f}"
+        if chain["pcr"] is not None else "N/A",
+    )
+    col3.metric("Expiry", str(chain["expiry"]))
+
+    tab1, tab2 = st.tabs(["Calls (CE)", "Puts (PE)"])
+
+    with tab1:
+        st.dataframe(
+            chain["calls"],
+            use_container_width=True,
+            hide_index=True,
         )
-        col3.metric("Expiry", str(expiry))
 
-        tab1, tab2 = st.tabs(["Calls", "Puts"])
+    with tab2:
+        st.dataframe(
+            chain["puts"],
+            use_container_width=True,
+            hide_index=True,
+        )
 
-        with tab1:
-            st.dataframe(
-                calls.head(20),
-                use_container_width=True,
-                hide_index=True
-            )
+    st.caption(
+        "Option-chain values are provider data and may be delayed or unavailable."
+    )
 
-        with tab2:
-            st.dataframe(
-                puts.head(20),
-                use_container_width=True,
-                hide_index=True
-            )
+else:
+    st.info(
+        "Run Market Analysis. If an Iron Condor is recommended, "
+        "the NSE option chain will load automatically here."
+    )
 
-    except Exception as error:
-        st.error(f"Could not load option chain: {error}")
+    if st.button("Load Option Chain Manually"):
+        try:
+            with st.spinner("Fetching NSE option chain..."):
+                (
+                    calls,
+                    puts,
+                    expiries,
+                    spot,
+                    pcr,
+                    expiry,
+                ) = get_nse_option_chain(index)
+
+            st.session_state["option_chain_data"] = {
+                "calls": calls,
+                "puts": puts,
+                "expiries": expiries,
+                "spot": spot,
+                "pcr": pcr,
+                "expiry": expiry,
+            }
+
+            st.rerun()
+
+        except Exception as error:
+            st.error(f"Could not load option chain: {error}")
 
 
 # ---------------------------------------------------------
@@ -120,369 +387,189 @@ if st.button("Load NSE Option Chain"):
 # ---------------------------------------------------------
 
 st.divider()
-st.header("3. Defined-Risk Payoff Calculator")
+st.header("3. Strategy Payoff Calculator")
 
-st.caption(
-    "Enter the option premiums, strikes and contract quantity "
-    "to calculate the theoretical expiry payoff."
+recommended_strategy = (
+    st.session_state.get("market_recommendation", {}).get("strategy", "")
 )
 
-strategy_type = st.selectbox(
-    "Select Strategy",
-    [
-        "Bull Put Credit Spread",
-        "Bear Call Credit Spread",
-        "Iron Condor",
-        "Bull Call Debit Spread",
-    ],
-)
+if recommended_strategy == "Iron Condor":
 
-col1, col2, col3 = st.columns(3)
+    st.subheader("Iron Condor — Automatically Populated")
 
-with col1:
-    spot = st.number_input(
-        "Current Spot Price",
-        min_value=1.0,
-        value=25000.0,
-        step=50.0,
-    )
+    if "iron_condor_data" not in st.session_state:
 
-with col2:
-    lot_size = st.number_input(
-        "Lot Size",
-        min_value=1,
-        value=65,
-        step=1,
-    )
-
-with col3:
-    lots = st.number_input(
-        "Number of Lots",
-        min_value=1,
-        value=1,
-        step=1,
-    )
-
-quantity = int(lot_size * lots)
-
-st.divider()
-
-# ---------------------------------------------------------
-# PAYOFF CALCULATION
-# ---------------------------------------------------------
-
-if strategy_type == "Bull Put Credit Spread":
-
-    st.subheader("Bull Put Credit Spread")
-
-    col1, col2, col3 = st.columns(3)
-
-    with col1:
-        short_strike = st.number_input(
-            "Short Put Strike",
-            min_value=1.0,
-            value=float(spot),
-            step=50.0,
+        st.warning(
+            "The market assessment recommends an Iron Condor, "
+            "but option-chain data could not be converted into a valid "
+            "four-leg structure. Refresh the option chain or check the premiums."
         )
 
-    with col2:
-        width = st.number_input(
-            "Spread Width",
-            min_value=1.0,
-            value=100.0,
-            step=50.0,
+    else:
+
+        ic = st.session_state["iron_condor_data"]
+
+        st.caption(
+            "The four legs and premiums below are populated from the NSE "
+            "option chain. You can adjust them before calculating."
         )
 
-    with col3:
-        short_premium = st.number_input(
-            "Short Put Premium",
-            min_value=0.0,
-            value=50.0,
-            step=1.0,
-        )
+        st.markdown("**Put side — protective wing**")
 
-    long_premium = st.number_input(
-        "Long Put Premium",
-        min_value=0.0,
-        value=20.0,
-        step=1.0,
-    )
+        c1, c2 = st.columns(2)
 
-    if st.button("Calculate Payoff", type="primary"):
-        try:
-            result = credit_spread_payoff(
-                short_premium,
-                long_premium,
-                width,
-                int(lot_size),
-                int(lots),
+        with c1:
+            short_put = st.number_input(
+                "Short Put Strike",
+                min_value=1.0,
+                key="ic_short_put",
             )
 
-            long_strike = short_strike - width
-            credit = short_premium - long_premium
-
-            prices = np.linspace(
-                max(0, spot - 2 * width - 500),
-                spot + 2 * width + 500,
-                200,
+            short_put_premium = st.number_input(
+                "Short Put Premium",
+                min_value=0.0,
+                key="ic_short_put_premium",
             )
 
-            pnl = (
-                credit
-                - np.maximum(short_strike - prices, 0)
-                + np.maximum(long_strike - prices, 0)
-            ) * quantity
+        with c2:
+            long_put = st.number_input(
+                "Long Put Strike (Protective)",
+                min_value=1.0,
+                key="ic_long_put",
+            )
 
-            st.session_state["strategy_result"] = result
-            st.session_state["payoff_prices"] = prices
-            st.session_state["payoff_pnl"] = pnl
-            st.session_state["strategy_name"] = strategy_type
+            long_put_premium = st.number_input(
+                "Long Put Premium",
+                min_value=0.0,
+                key="ic_long_put_premium",
+            )
 
-        except Exception as error:
-            st.error(f"Calculation failed: {error}")
+        st.markdown("**Call side — protective wing**")
 
+        c1, c2 = st.columns(2)
 
-elif strategy_type == "Bear Call Credit Spread":
+        with c1:
+            short_call = st.number_input(
+                "Short Call Strike",
+                min_value=1.0,
+                key="ic_short_call",
+            )
 
-    st.subheader("Bear Call Credit Spread")
+            short_call_premium = st.number_input(
+                "Short Call Premium",
+                min_value=0.0,
+                key="ic_short_call_premium",
+            )
 
-    col1, col2, col3 = st.columns(3)
+        with c2:
+            long_call = st.number_input(
+                "Long Call Strike (Protective)",
+                min_value=1.0,
+                key="ic_long_call",
+            )
 
-    with col1:
-        short_strike = st.number_input(
-            "Short Call Strike",
-            min_value=1.0,
-            value=float(spot),
-            step=50.0,
+            long_call_premium = st.number_input(
+                "Long Call Premium",
+                min_value=0.0,
+                key="ic_long_call_premium",
+            )
+
+        put_credit = short_put_premium - long_put_premium
+        call_credit = short_call_premium - long_call_premium
+
+        put_width = short_put - long_put
+        call_width = long_call - short_call
+
+        st.divider()
+
+        col1, col2, col3 = st.columns(3)
+
+        col1.metric("Net Put Credit", f"₹{put_credit:.2f}")
+        col2.metric("Net Call Credit", f"₹{call_credit:.2f}")
+        col3.metric(
+            "Total Credit",
+            f"₹{put_credit + call_credit:.2f}",
         )
 
-    with col2:
-        width = st.number_input(
-            "Spread Width",
-            min_value=1.0,
-            value=100.0,
-            step=50.0,
-        )
+        if st.button("Calculate Iron Condor Payoff", type="primary"):
 
-    with col3:
-        short_premium = st.number_input(
-            "Short Call Premium",
-            min_value=0.0,
-            value=50.0,
-            step=1.0,
-        )
+            try:
+                if short_put <= long_put:
+                    raise ValueError(
+                        "Short Put must be above Long Put."
+                    )
 
-    long_premium = st.number_input(
-        "Long Call Premium",
-        min_value=0.0,
-        value=20.0,
-        step=1.0,
+                if long_call <= short_call:
+                    raise ValueError(
+                        "Long Call must be above Short Call."
+                    )
+
+                if put_credit <= 0 or call_credit <= 0:
+                    raise ValueError(
+                        "Both spreads must have positive net credit."
+                    )
+
+                if put_credit >= put_width or call_credit >= call_width:
+                    raise ValueError(
+                        "Net credit must be smaller than each wing width."
+                    )
+
+                result = iron_condor_payoff(
+                    put_credit,
+                    call_credit,
+                    put_width,
+                    call_width,
+                    int(lot_size),
+                    int(lots),
+                )
+
+                spot = float(
+                    st.session_state["option_chain_data"]["spot"]
+                )
+
+                prices = np.linspace(
+                    max(0, short_put - 2 * put_width),
+                    long_call + 2 * call_width,
+                    300,
+                )
+
+                pnl = calculate_iron_condor_curve(
+                    prices,
+                    short_put,
+                    long_put,
+                    short_call,
+                    long_call,
+                    put_credit,
+                    call_credit,
+                    int(lot_size) * int(lots),
+                )
+
+                st.session_state["strategy_result"] = result
+                st.session_state["payoff_prices"] = prices
+                st.session_state["payoff_pnl"] = pnl
+
+            except Exception as error:
+                st.error(f"Payoff calculation failed: {error}")
+
+
+elif recommended_strategy == "NO TRADE":
+
+    st.warning(
+        "The market assessment says NO TRADE. "
+        "The payoff calculator is not preloaded with a strategy."
     )
-
-    if st.button("Calculate Payoff", type="primary"):
-        try:
-            result = credit_spread_payoff(
-                short_premium,
-                long_premium,
-                width,
-                int(lot_size),
-                int(lots),
-            )
-
-            long_strike = short_strike + width
-            credit = short_premium - long_premium
-
-            prices = np.linspace(
-                max(0, spot - 2 * width - 500),
-                spot + 2 * width + 500,
-                200,
-            )
-
-            pnl = (
-                credit
-                - np.maximum(prices - short_strike, 0)
-                + np.maximum(prices - long_strike, 0)
-            ) * quantity
-
-            st.session_state["strategy_result"] = result
-            st.session_state["payoff_prices"] = prices
-            st.session_state["payoff_pnl"] = pnl
-            st.session_state["strategy_name"] = strategy_type
-
-        except Exception as error:
-            st.error(f"Calculation failed: {error}")
-
-
-elif strategy_type == "Bull Call Debit Spread":
-
-    st.subheader("Bull Call Debit Spread")
-
-    col1, col2, col3 = st.columns(3)
-
-    with col1:
-        long_strike = st.number_input(
-            "Long Call Strike",
-            min_value=1.0,
-            value=float(spot),
-            step=50.0,
-        )
-
-    with col2:
-        width = st.number_input(
-            "Spread Width",
-            min_value=1.0,
-            value=100.0,
-            step=50.0,
-        )
-
-    with col3:
-        long_premium = st.number_input(
-            "Long Call Premium",
-            min_value=0.0,
-            value=50.0,
-            step=1.0,
-        )
-
-    short_premium = st.number_input(
-        "Short Call Premium",
-        min_value=0.0,
-        value=20.0,
-        step=1.0,
-    )
-
-    if st.button("Calculate Payoff", type="primary"):
-        try:
-            result = debit_spread_payoff(
-                long_premium,
-                short_premium,
-                width,
-                int(lot_size),
-                int(lots),
-            )
-
-            short_strike = long_strike + width
-            debit = long_premium - short_premium
-
-            prices = np.linspace(
-                max(0, spot - 2 * width - 500),
-                spot + 2 * width + 500,
-                200,
-            )
-
-            pnl = (
-                np.maximum(prices - long_strike, 0)
-                - np.maximum(prices - short_strike, 0)
-                - debit
-            ) * quantity
-
-            st.session_state["strategy_result"] = result
-            st.session_state["payoff_prices"] = prices
-            st.session_state["payoff_pnl"] = pnl
-            st.session_state["strategy_name"] = strategy_type
-
-        except Exception as error:
-            st.error(f"Calculation failed: {error}")
 
 
 else:
 
-    st.subheader("Iron Condor")
-
-    col1, col2 = st.columns(2)
-
-    with col1:
-        st.markdown("**Put Spread**")
-
-        short_put_strike = st.number_input(
-            "Short Put Strike",
-            min_value=1.0,
-            value=float(spot - 200),
-            step=50.0,
-        )
-
-        put_width = st.number_input(
-            "Put Wing Width",
-            min_value=1.0,
-            value=100.0,
-            step=50.0,
-        )
-
-        put_credit = st.number_input(
-            "Net Put Credit",
-            min_value=0.0,
-            value=30.0,
-            step=1.0,
-        )
-
-    with col2:
-        st.markdown("**Call Spread**")
-
-        short_call_strike = st.number_input(
-            "Short Call Strike",
-            min_value=1.0,
-            value=float(spot + 200),
-            step=50.0,
-        )
-
-        call_width = st.number_input(
-            "Call Wing Width",
-            min_value=1.0,
-            value=100.0,
-            step=50.0,
-        )
-
-        call_credit = st.number_input(
-            "Net Call Credit",
-            min_value=0.0,
-            value=30.0,
-            step=1.0,
-        )
-
-    if st.button("Calculate Payoff", type="primary"):
-        try:
-            result = iron_condor_payoff(
-                put_credit,
-                call_credit,
-                put_width,
-                call_width,
-                int(lot_size),
-                int(lots),
-            )
-
-            long_put_strike = short_put_strike - put_width
-            long_call_strike = short_call_strike + call_width
-
-            prices = np.linspace(
-                max(0, spot - 2 * max(put_width, 500)),
-                spot + 2 * max(call_width, 500),
-                250,
-            )
-
-            put_loss = (
-                np.maximum(short_put_strike - prices, 0)
-                - np.maximum(long_put_strike - prices, 0)
-            )
-
-            call_loss = (
-                np.maximum(prices - short_call_strike, 0)
-                - np.maximum(prices - long_call_strike, 0)
-            )
-
-            pnl = (
-                put_credit + call_credit - put_loss - call_loss
-            ) * quantity
-
-            st.session_state["strategy_result"] = result
-            st.session_state["payoff_prices"] = prices
-            st.session_state["payoff_pnl"] = pnl
-            st.session_state["strategy_name"] = strategy_type
-
-        except Exception as error:
-            st.error(f"Calculation failed: {error}")
+    st.info(
+        "No Iron Condor recommendation is active. "
+        "Run Market Analysis to load the current market assessment."
+    )
 
 
 # ---------------------------------------------------------
-# DISPLAY RESULTS
+# PAYOFF RESULTS
 # ---------------------------------------------------------
 
 if "strategy_result" in st.session_state:
@@ -490,7 +577,7 @@ if "strategy_result" in st.session_state:
     result = st.session_state["strategy_result"]
 
     st.divider()
-    st.subheader("Payoff Summary")
+    st.subheader("Expiry Payoff Summary")
 
     col1, col2, col3 = st.columns(3)
 
@@ -504,18 +591,13 @@ if "strategy_result" in st.session_state:
         f"₹{result['max_loss']:,.2f}",
     )
 
-    rr = result.get("risk_reward")
+    risk_reward = result.get("risk_reward")
 
     col3.metric(
         "Reward / Risk",
-        f"{rr:.2f}" if rr is not None else "N/A",
+        f"{risk_reward:.2f}"
+        if risk_reward is not None else "N/A",
     )
-
-    if "net_credit" in result:
-        st.metric(
-            "Net Credit Per Unit",
-            f"₹{result['net_credit']:.2f}",
-        )
 
     fig = go.Figure()
 
@@ -532,17 +614,11 @@ if "strategy_result" in st.session_state:
     fig.add_hline(
         y=0,
         line_dash="dash",
-        annotation_text="Break-even P&L",
-    )
-
-    fig.add_vline(
-        x=spot,
-        line_dash="dot",
-        annotation_text="Current Spot",
+        annotation_text="Break-even",
     )
 
     fig.update_layout(
-        title=f"Expiry Payoff - {st.session_state['strategy_name']}",
+        title="Iron Condor — Expiry Payoff",
         xaxis_title="Underlying Price at Expiry",
         yaxis_title="Profit / Loss (₹)",
         hovermode="x unified",
@@ -552,8 +628,8 @@ if "strategy_result" in st.session_state:
     st.plotly_chart(fig, use_container_width=True)
 
     st.caption(
-        "Payoff is theoretical at expiry and excludes brokerage, "
-        "taxes, slippage and other transaction costs."
+        "Theoretical expiry payoff only. Brokerage, taxes, slippage, "
+        "early assignment and execution risk are excluded."
     )
 
 
@@ -565,5 +641,5 @@ st.divider()
 
 st.caption(
     "StockSignal | Experimental research tool. "
-    "Verify all market data and calculations independently."
+    "Verify market data and calculations independently."
 )
