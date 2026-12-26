@@ -1,426 +1,139 @@
 import streamlit as st
 import pandas as pd
-import yfinance as yf
-from nse_data import get_nse_option_chain   # remove this line if unused
 from datetime import datetime
-
+from nse_data import get_nse_option_chain
 
 # ---------------------------------------------------------
 # PAGE CONFIGURATION
 # ---------------------------------------------------------
-
 st.set_page_config(
     page_title="NSE Options Chain | StockSignal",
     page_icon="📊",
     layout="wide",
 )
 
-st.title("📊 NSE Finance Options Chain")
-st.caption("Testing Yahoo Finance option-chain availability")
-
-
-# ---------------------------------------------------------
-# DATA SOURCE INFORMATION
-# ---------------------------------------------------------
-
-st.warning(
-    "Yahoo Finance does not reliably provide NSE index option-chain "
-    "data through its Python API. This page tests availability. "
-    "Missing data does not mean that no exchange contracts exist."
-)
-
-
-# ---------------------------------------------------------
-# SYMBOL CONFIGURATION
-# ---------------------------------------------------------
-
-INDEX_SYMBOLS = {
-    "NIFTY": "^NSEI",
-    "BANK NIFTY": "^NSEBANK",
-}
-
-
-# ---------------------------------------------------------
-# FETCH UNDERLYING DATA
-# ---------------------------------------------------------
-
-@st.cache_data(ttl=300, show_spinner=False)
-def fetch_underlying(symbol):
-
-    ticker = yf.Ticker(symbol)
-
-    history = ticker.history(
-        period="5d",
-        interval="1d",
-    )
-
-    if history is None or history.empty:
-        raise RuntimeError(
-            "Yahoo Finance returned no underlying price data."
-        )
-
-    last_price = float(history["Close"].dropna().iloc[-1])
-
-    return last_price, history
-
-
-# ---------------------------------------------------------
-# FETCH OPTION EXPIRIES
-# ---------------------------------------------------------
-
-@st.cache_data(ttl=300, show_spinner=False)
-def fetch_expiries(symbol):
-
-    ticker = yf.Ticker(symbol)
-
-    expiries = ticker.options
-
-    if not expiries:
-        return []
-
-    return list(expiries)
-
-
-# ---------------------------------------------------------
-# FETCH OPTION CHAIN
-# ---------------------------------------------------------
-
-@st.cache_data(ttl=300, show_spinner=False)
-def fetch_option_chain(symbol, expiry):
-
-    ticker = yf.Ticker(symbol)
-
-    chain = ticker.option_chain(expiry)
-
-    calls = chain.calls.copy()
-    puts = chain.puts.copy()
-
-    calls["option_type"] = "CE"
-    puts["option_type"] = "PE"
-
-    combined = pd.concat(
-        [calls, puts],
-        ignore_index=True,
-    )
-
-    return calls, puts, combined
-
-
-# ---------------------------------------------------------
-# DISPLAY HELPERS
-# ---------------------------------------------------------
-
-def display_option_table(frame):
-
-    if frame is None or frame.empty:
-        st.info("No contracts returned.")
-        return
-
-    preferred_columns = [
-        "contractSymbol",
-        "strike",
-        "lastPrice",
-        "bid",
-        "ask",
-        "volume",
-        "openInterest",
-        "impliedVolatility",
-        "lastTradeDate",
-    ]
-
-    available_columns = [
-        col for col in preferred_columns
-        if col in frame.columns
-    ]
-
-    st.dataframe(
-        frame[available_columns],
-        use_container_width=True,
-        hide_index=True,
-    )
-
+st.title("📊 NSE Options Chain")
+st.caption("Live option chain data via NSE")
 
 # ---------------------------------------------------------
 # SIDEBAR
 # ---------------------------------------------------------
-
-st.sidebar.header("Data Settings")
+st.sidebar.header("Settings")
 
 selected_index = st.sidebar.selectbox(
     "Select Index",
-    list(INDEX_SYMBOLS.keys()),
+    ["NIFTY", "BANKNIFTY"],
 )
 
-symbol = INDEX_SYMBOLS[selected_index]
-
-if st.sidebar.button("Refresh Yahoo Data"):
-
+if st.sidebar.button("Refresh Data"):
     st.cache_data.clear()
-
     st.rerun()
 
-
 # ---------------------------------------------------------
-# UNDERLYING ANALYSIS
+# FETCH DATA
 # ---------------------------------------------------------
-
-st.header("1. Underlying Index")
+st.header("1. Option Chain Data")
 
 try:
+    with st.spinner(f"Fetching {selected_index} option chain..."):
+        calls, puts, expiries, spot, pcr, selected_expiry = get_nse_option_chain(selected_index)
 
-    with st.spinner("Fetching index data..."):
+    # Spot & PCR
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Spot Price", f"{spot:,.2f}")
+    col2.metric("PCR (OI)", f"{pcr:.3f}" if pcr else "N/A")
+    col3.metric("Expiry", selected_expiry)
 
-        last_price, history = fetch_underlying(symbol)
+    st.caption(f"Fetched at: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 
-    st.metric(
-        label=f"{selected_index} Last Available Close",
-        value=f"{last_price:,.2f}",
-    )
-
-    st.caption(
-        f"Latest available daily candle: "
-        f"{history.index[-1]}"
-    )
-
-except Exception as error:
-
-    st.error(
-        f"Unable to fetch underlying data: {error}"
-    )
-
+except Exception as e:
+    st.error(f"Failed to fetch option chain: {e}")
     st.stop()
 
+# ---------------------------------------------------------
+# EXPIRY SELECTION (optional re-fetch)
+# ---------------------------------------------------------
+if expiries:
+    st.subheader("Available Expiries")
+    chosen_expiry = st.selectbox("Select Expiry", expiries, index=0)
+
+    if chosen_expiry != selected_expiry:
+        try:
+            with st.spinner("Loading selected expiry..."):
+                calls, puts, _, spot, pcr, selected_expiry = get_nse_option_chain(
+                    selected_index, expiry=chosen_expiry
+                )
+            st.success(f"Loaded expiry: {selected_expiry}")
+        except Exception as e:
+            st.warning(f"Could not load selected expiry: {e}")
 
 # ---------------------------------------------------------
-# OPTION EXPIRY AVAILABILITY
+# CALLS & PUTS TABS
 # ---------------------------------------------------------
-
 st.divider()
+st.header("2. Option Chain")
 
-st.header("2. Available Option Expiries")
+tab1, tab2, tab3 = st.tabs(["Calls (CE)", "Puts (PE)", "Combined Summary"])
 
-try:
+def clean_display(df):
+    if df is None or df.empty:
+        return pd.DataFrame()
+    # Keep useful columns if they exist
+    preferred = [
+        "strikePrice", "lastPrice", "bidPrice", "askPrice",
+        "openInterest", "changeinOpenInterest", "impliedVolatility",
+        "totalTradedVolume", "underlyingValue"
+    ]
+    cols = [c for c in preferred if c in df.columns]
+    return df[cols] if cols else df
 
-    with st.spinner("Checking Yahoo Finance option expiries..."):
+with tab1:
+    st.subheader("Calls")
+    st.dataframe(clean_display(calls), use_container_width=True, hide_index=True)
 
-        expiries = fetch_expiries(symbol)
+with tab2:
+    st.subheader("Puts")
+    st.dataframe(clean_display(puts), use_container_width=True, hide_index=True)
 
-    if not expiries:
-
-        st.error(
-            "Yahoo Finance did not return any option expiries "
-            f"for {selected_index} ({symbol})."
-        )
-
-        st.warning(
-            "NSE option-chain data may not be supported by "
-            "Yahoo Finance's Python API for this index."
-        )
-
-        st.info(
-            "Underlying index data is available, but this does "
-            "not establish that NSE option premiums, OI or volume "
-            "are available."
-        )
-
-        st.stop()
-
-    st.success(
-        f"Yahoo Finance returned {len(expiries)} expiry dates."
-    )
-
-    selected_expiry = st.selectbox(
-        "Select Expiry",
-        expiries,
-    )
-
-    st.write(
-        f"Selected expiry: **{selected_expiry}**"
-    )
-
-except Exception as error:
-
-    st.error(
-        f"Expiry lookup failed: {error}"
-    )
-
-    st.stop()
-
-
-# ---------------------------------------------------------
-# OPTION CHAIN
-# ---------------------------------------------------------
-
-st.divider()
-
-st.header("3. Option Chain")
-
-try:
-
-    with st.spinner("Fetching calls and puts..."):
-
-        calls, puts, combined = fetch_option_chain(
-            symbol,
-            selected_expiry,
-        )
-
-    if combined.empty:
-
-        st.error(
-            "Yahoo Finance returned an empty option chain."
-        )
-
-        st.stop()
-
-    col1, col2 = st.columns(2)
-
-    col1.metric(
-        "Call Contracts",
-        len(calls),
-    )
-
-    col2.metric(
-        "Put Contracts",
-        len(puts),
-    )
-
-    tab1, tab2, tab3 = st.tabs(
-        ["Calls (CE)", "Puts (PE)", "Combined"]
-    )
-
-    with tab1:
-        display_option_table(calls)
-
-    with tab2:
-        display_option_table(puts)
-
-    with tab3:
-        display_option_table(combined)
-
-except Exception as error:
-
-    st.error(
-        f"Option-chain request failed: {error}"
-    )
-
-    st.stop()
-
-
-# ---------------------------------------------------------
-# PCR CALCULATION
-# ---------------------------------------------------------
-
-st.divider()
-
-st.header("4. Put-Call Ratio")
-
-if (
-    "openInterest" in calls.columns
-    and "openInterest" in puts.columns
-):
-
-    call_oi = pd.to_numeric(
-        calls["openInterest"],
-        errors="coerce",
-    ).sum()
-
-    put_oi = pd.to_numeric(
-        puts["openInterest"],
-        errors="coerce",
-    ).sum()
-
-    if call_oi > 0:
-
-        pcr = put_oi / call_oi
-
-        col1, col2, col3 = st.columns(3)
-
-        col1.metric(
-            "Total Call OI",
-            f"{call_oi:,.0f}",
-        )
-
-        col2.metric(
-            "Total Put OI",
-            f"{put_oi:,.0f}",
-        )
-
-        col3.metric(
-            "PCR (OI)",
-            f"{pcr:.3f}",
-        )
-
-        st.caption(
-            "PCR is calculated using the contracts returned "
-            "by Yahoo Finance. It is not an exchange-verified "
-            "complete NSE option-chain PCR."
-        )
-
+with tab3:
+    st.subheader("Summary")
+    if not calls.empty and not puts.empty:
+        summary = pd.DataFrame({
+            "Metric": ["Total Call OI", "Total Put OI", "PCR"],
+            "Value": [
+                int(calls["openInterest"].sum()) if "openInterest" in calls.columns else 0,
+                int(puts["openInterest"].sum()) if "openInterest" in puts.columns else 0,
+                f"{pcr:.3f}" if pcr else "N/A"
+            ]
+        })
+        st.dataframe(summary, use_container_width=True, hide_index=True)
     else:
-
-        st.warning(
-            "Call OI is unavailable or zero. PCR cannot be calculated."
-        )
-
-else:
-
-    st.warning(
-        "Open Interest fields are unavailable. PCR cannot be calculated."
-    )
-
-
-# ---------------------------------------------------------
-# DATA QUALITY
-# ---------------------------------------------------------
-
-st.divider()
-
-st.header("5. Data Quality Check")
-
-st.write(
-    f"**Underlying:** {selected_index}"
-)
-
-st.write(
-    f"**Yahoo symbol:** {symbol}"
-)
-
-st.write(
-    f"**Expiry:** {selected_expiry}"
-)
-
-st.write(
-    f"**Fetched at:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
-)
-
-if "lastTradeDate" in combined.columns:
-
-    valid_trades = combined["lastTradeDate"].notna().sum()
-
-    st.write(
-        f"**Contracts with a trade timestamp:** "
-        f"{valid_trades} / {len(combined)}"
-    )
-
-st.caption(
-    "This timestamp indicates when StockSignal fetched the data, "
-    "not when the underlying exchange last updated it."
-)
-
+        st.info("No data available for summary.")
 
 # ---------------------------------------------------------
 # EXPORT
 # ---------------------------------------------------------
+st.divider()
+st.header("3. Export")
+
+if not calls.empty or not puts.empty:
+    combined = pd.concat([
+        calls.assign(option_type="CE"),
+        puts.assign(option_type="PE")
+    ], ignore_index=True)
+
+    csv = combined.to_csv(index=False).encode("utf-8")
+    st.download_button(
+        label="Download Option Chain (CSV)",
+        data=csv,
+        file_name=f"{selected_index}_{selected_expiry}_option_chain.csv",
+        mime="text/csv",
+    )
+else:
+    st.info("No data to export.")
 
 st.divider()
-
-st.header("6. Export Data")
-
-csv_data = combined.to_csv(index=False).encode("utf-8")
-
-st.download_button(
-    label="Download Option Chain CSV",
-    data=csv_data,
-    file_name=f"{selected_index}_{selected_expiry}_option_chain.csv",
-    mime="text/csv",
+st.caption(
+    "Data sourced from NSE via the unofficial `nse` library. "
+    "Use for research and analysis only. Not financial advice."
 )
