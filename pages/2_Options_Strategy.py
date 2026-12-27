@@ -104,35 +104,60 @@ def show_options_paper_trading():
 
     if positions:
         st.write("**Open Options Positions**")
-        rows = []
-        for pos in positions:
-            rows.append({
-                "Strategy": pos.get("strategy", "Iron Condor"),
-                "Underlying": pos.get("underlying", "NIFTY"),
-                "Entry Credit": f"₹{pos.get('entry_credit', 0):,.2f}",
-                "Qty": pos.get("quantity", 0),
-                "Max Profit": f"₹{pos.get('max_profit', 0):,.2f}",
-                "Max Loss": f"₹{pos.get('max_loss', 0):,.2f}",
-                "Entry Time": pos.get("entry_time", "N/A"),
-            })
-        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
+        # Flatten legs for display
+        display_rows = []
+        for idx, pos in enumerate(positions):
+            strategy = pos.get("strategy", "Iron Condor")
+            underlying = pos.get("underlying", "NIFTY")
+            qty = pos.get("quantity", 0)
+            entry_time = pos.get("entry_time", "N/A")
+            legs = pos.get("legs", [])
+
+            if legs:
+                for leg in legs:
+                    display_rows.append({
+                        "Position #": idx + 1,
+                        "Strategy": strategy,
+                        "Underlying": underlying,
+                        "Leg": leg.get("action"),
+                        "Strike": leg.get("strike"),
+                        "Type": leg.get("option_type"),
+                        "Premium": f"₹{leg.get('premium', 0):.2f}",
+                        "Qty": qty,
+                        "Entry Time": entry_time,
+                    })
+            else:
+                # Fallback for old single-position style
+                display_rows.append({
+                    "Position #": idx + 1,
+                    "Strategy": strategy,
+                    "Underlying": underlying,
+                    "Leg": "Combined",
+                    "Strike": "-",
+                    "Type": "-",
+                    "Premium": f"₹{pos.get('entry_credit', 0):.2f}",
+                    "Qty": qty,
+                    "Entry Time": entry_time,
+                })
+
+        if display_rows:
+            st.dataframe(pd.DataFrame(display_rows), use_container_width=True, hide_index=True)
+
+        # Close buttons (one per strategy group)
         for i, pos in enumerate(positions):
-            if st.button(f"Close Position #{i+1}", key=f"close_opt_{i}"):
-                exit_credit = pos.get("entry_credit", 0)
-                pnl = (pos.get("entry_credit", 0) - exit_credit) * pos.get("quantity", 1)
+            if st.button(f"Close Full Position #{i+1}", key=f"close_opt_{i}"):
                 closed.append({
                     "Strategy": pos.get("strategy"),
                     "Underlying": pos.get("underlying"),
-                    "Entry Credit": pos.get("entry_credit"),
-                    "Exit Credit": exit_credit,
                     "Qty": pos.get("quantity"),
-                    "P&L": round(pnl, 2),
+                    "Entry Credit": pos.get("entry_credit", 0),
+                    "P&L": 0.0,  # Placeholder — enhance later with mark-to-market
                     "Result": "CLOSED",
                     "Entry Time": pos.get("entry_time"),
                     "Exit Time": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"),
+                    "Legs": pos.get("legs", []),
                 })
-                st.session_state.options_daily_pnl += pnl
                 positions.pop(i)
                 st.session_state.options_paper_positions = positions
                 st.session_state.options_closed_trades = closed
@@ -351,7 +376,6 @@ if st.button("Analyse Market", type="primary"):
         st.session_state["market_snapshot"] = snapshot
         st.session_state["market_recommendation"] = recommendation
 
-        # Try to load option chain + auto Iron Condor (non-blocking)
         chain = load_option_chain(index)
         if chain:
             st.session_state["option_chain_data"] = chain
@@ -379,6 +403,21 @@ if "market_snapshot" in st.session_state:
     st.markdown(f"**{recommendation['strategy']}**")
     st.write(recommendation.get("structure", ""))
     st.caption(recommendation.get("reason", ""))
+
+    # Explicit trade list for Iron Condor
+    if recommendation["strategy"] == "Iron Condor":
+        st.markdown("### Trades to Execute (Iron Condor)")
+        ic = st.session_state.get("iron_condor_data")
+        if ic:
+            st.markdown(f"""
+            **Sell** Put at **{ic['short_put']:.0f}** (Premium ≈ ₹{ic['short_put_premium']:.2f})  
+            **Buy** Put at **{ic['long_put']:.0f}** (Premium ≈ ₹{ic['long_put_premium']:.2f})  
+            **Sell** Call at **{ic['short_call']:.0f}** (Premium ≈ ₹{ic['short_call_premium']:.2f})  
+            **Buy** Call at **{ic['long_call']:.0f}** (Premium ≈ ₹{ic['long_call_premium']:.2f})  
+            """)
+            st.caption(f"Net Credit ≈ ₹{ic['total_credit']:.2f} per unit | Quantity = {lot_size * lots}")
+        else:
+            st.info("Enter the 4 legs manually in the calculator below, then execute paper trade.")
 
 if "analysis_error" in st.session_state:
     st.error("Setup error: " + st.session_state["analysis_error"])
@@ -414,7 +453,6 @@ st.header("3. Strategy Payoff Calculator")
 recommendation = st.session_state.get("market_recommendation", {})
 recommended_strategy = recommendation.get("strategy", "")
 
-# Always show Iron Condor inputs when recommended (even if auto-selection failed)
 if recommended_strategy == "Iron Condor":
     st.subheader("Iron Condor")
 
@@ -424,7 +462,6 @@ if recommended_strategy == "Iron Condor":
     else:
         st.warning("Auto-selection unavailable (market closed or no valid premiums). Enter values manually.")
 
-    # Defaults (use auto data if available, otherwise sensible ATM-ish defaults)
     spot = st.session_state.get("option_chain_data", {}).get("spot", 24000)
     defaults = {
         "ic_short_put": ic["short_put"] if ic else round(spot * 0.98 / 50) * 50,
@@ -508,6 +545,10 @@ if recommended_strategy == "Iron Condor":
                 "long_put": long_put,
                 "short_call": short_call,
                 "long_call": long_call,
+                "short_put_premium": short_put_premium,
+                "long_put_premium": long_put_premium,
+                "short_call_premium": short_call_premium,
+                "long_call_premium": long_call_premium,
                 "total_credit": total_credit,
                 "quantity": quantity,
             }
@@ -553,8 +594,34 @@ if "strategy_result" in st.session_state and "payoff_prices" in st.session_state
 
     st.divider()
     if not st.session_state.get("options_trading_disabled", False):
-        if st.button("Execute Paper Trade (Iron Condor)", type="primary"):
+        if st.button("Execute Paper Trade (All 4 Legs)", type="primary"):
             details = st.session_state.get("current_ic_details", {})
+            legs = [
+                {
+                    "action": "SELL",
+                    "option_type": "PUT",
+                    "strike": details.get("short_put"),
+                    "premium": details.get("short_put_premium", 0),
+                },
+                {
+                    "action": "BUY",
+                    "option_type": "PUT",
+                    "strike": details.get("long_put"),
+                    "premium": details.get("long_put_premium", 0),
+                },
+                {
+                    "action": "SELL",
+                    "option_type": "CALL",
+                    "strike": details.get("short_call"),
+                    "premium": details.get("short_call_premium", 0),
+                },
+                {
+                    "action": "BUY",
+                    "option_type": "CALL",
+                    "strike": details.get("long_call"),
+                    "premium": details.get("long_call_premium", 0),
+                },
+            ]
             new_pos = {
                 "strategy": "Iron Condor",
                 "underlying": index,
@@ -562,12 +629,7 @@ if "strategy_result" in st.session_state and "payoff_prices" in st.session_state
                 "quantity": details.get("quantity", 0),
                 "max_profit": result["max_profit"],
                 "max_loss": result["max_loss"],
-                "strikes": {
-                    "short_put": details.get("short_put"),
-                    "long_put": details.get("long_put"),
-                    "short_call": details.get("short_call"),
-                    "long_call": details.get("long_call"),
-                },
+                "legs": legs,
                 "entry_time": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"),
             }
             if "options_paper_positions" not in st.session_state:
@@ -578,7 +640,7 @@ if "strategy_result" in st.session_state and "payoff_prices" in st.session_state
                 st.session_state.get("options_closed_trades", []),
                 st.session_state.get("options_daily_pnl", 0.0),
             )
-            st.success("Paper trade executed successfully!")
+            st.success("Paper trade executed — all 4 legs recorded!")
             st.rerun()
     else:
         st.warning("Trading disabled due to daily loss limit.")
@@ -590,4 +652,4 @@ if "strategy_result" in st.session_state and "payoff_prices" in st.session_state
 st.divider()
 show_options_paper_trading()
 
-st.caption("Paper trading is simulated. Not real money. Use for practice only. Market closed handling improved.")
+st.caption("Paper trading is simulated. Not real money. Use for practice only.")
