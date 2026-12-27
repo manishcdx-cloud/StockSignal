@@ -28,7 +28,7 @@ st.set_page_config(
 
 st.title("📊 Options Strategy Analyzer")
 st.caption(
-    "Market regime analysis, automatic NSE option-chain loading, "
+    "Market regime analysis, NSE option-chain loading, "
     "defined-risk payoff analysis and Paper Trading."
 )
 
@@ -172,7 +172,7 @@ def clean_option_data(df):
         return pd.DataFrame()
     data = df.copy()
     if "strikePrice" not in data.columns:
-        raise ValueError("Missing option-chain column: strikePrice")
+        return pd.DataFrame()
     data["strikePrice"] = pd.to_numeric(data["strikePrice"], errors="coerce")
     for col in ["lastPrice", "bidPrice", "askPrice"]:
         if col not in data.columns:
@@ -192,94 +192,90 @@ def clean_option_data(df):
 
 
 def prepare_iron_condor(calls, puts, spot):
-    if spot is None or float(spot) <= 0:
-        raise ValueError("Invalid underlying spot price.")
-    calls = clean_option_data(calls)
-    puts = clean_option_data(puts)
-    if calls.empty or puts.empty:
-        raise ValueError("No valid option premiums found.")
-    if len(calls) < 2 or len(puts) < 2:
-        raise ValueError("Insufficient valid call or put contracts.")
-    spot = float(spot)
+    """Try to auto-select Iron Condor. Returns None if not possible."""
+    try:
+        if spot is None or float(spot) <= 0:
+            return None
+        calls = clean_option_data(calls)
+        puts = clean_option_data(puts)
+        if calls.empty or puts.empty or len(calls) < 2 or len(puts) < 2:
+            return None
 
-    put_pairs = []
-    for _, short in puts.iterrows():
-        short_strike = float(short["strikePrice"])
-        if short_strike >= spot:
-            continue
-        for _, long in puts.iterrows():
-            long_strike = float(long["strikePrice"])
-            if long_strike >= short_strike:
+        spot = float(spot)
+        put_pairs = []
+        for _, short in puts.iterrows():
+            short_strike = float(short["strikePrice"])
+            if short_strike >= spot:
                 continue
-            credit = float(short["usablePremium"]) - float(long["usablePremium"])
-            width = short_strike - long_strike
-            if credit > 0 and width > credit:
-                put_pairs.append({
-                    "short": short,
-                    "long": long,
-                    "credit": credit,
-                    "width": width,
-                    "distance": spot - short_strike,
-                })
+            for _, long in puts.iterrows():
+                long_strike = float(long["strikePrice"])
+                if long_strike >= short_strike:
+                    continue
+                credit = float(short["usablePremium"]) - float(long["usablePremium"])
+                width = short_strike - long_strike
+                if credit > 0 and width > credit:
+                    put_pairs.append({
+                        "short": short, "long": long, "credit": credit,
+                        "width": width, "distance": spot - short_strike,
+                    })
 
-    call_pairs = []
-    for _, short in calls.iterrows():
-        short_strike = float(short["strikePrice"])
-        if short_strike <= spot:
-            continue
-        for _, long in calls.iterrows():
-            long_strike = float(long["strikePrice"])
-            if long_strike <= short_strike:
+        call_pairs = []
+        for _, short in calls.iterrows():
+            short_strike = float(short["strikePrice"])
+            if short_strike <= spot:
                 continue
-            credit = float(short["usablePremium"]) - float(long["usablePremium"])
-            width = long_strike - short_strike
-            if credit > 0 and width > credit:
-                call_pairs.append({
-                    "short": short,
-                    "long": long,
-                    "credit": credit,
-                    "width": width,
-                    "distance": short_strike - spot,
-                })
+            for _, long in calls.iterrows():
+                long_strike = float(long["strikePrice"])
+                if long_strike <= short_strike:
+                    continue
+                credit = float(short["usablePremium"]) - float(long["usablePremium"])
+                width = long_strike - short_strike
+                if credit > 0 and width > credit:
+                    call_pairs.append({
+                        "short": short, "long": long, "credit": credit,
+                        "width": width, "distance": short_strike - spot,
+                    })
 
-    if not put_pairs or not call_pairs:
-        raise ValueError("No valid credit spreads found.")
+        if not put_pairs or not call_pairs:
+            return None
 
-    put_pairs.sort(key=lambda x: (x["distance"], x["width"]))
-    call_pairs.sort(key=lambda x: (x["distance"], x["width"]))
+        put_pairs.sort(key=lambda x: (x["distance"], x["width"]))
+        call_pairs.sort(key=lambda x: (x["distance"], x["width"]))
 
-    best = None
-    for put in put_pairs[:30]:
-        for call in call_pairs[:30]:
-            total_credit = put["credit"] + call["credit"]
-            max_loss = max(put["width"], call["width"]) - total_credit
-            if max_loss <= 0:
-                continue
-            score = put["distance"] + call["distance"] + (put["width"] + call["width"]) * 0.05
-            if best is None or score < best["score"]:
-                best = {"put": put, "call": call, "score": score}
+        best = None
+        for put in put_pairs[:30]:
+            for call in call_pairs[:30]:
+                total_credit = put["credit"] + call["credit"]
+                max_loss = max(put["width"], call["width"]) - total_credit
+                if max_loss <= 0:
+                    continue
+                score = put["distance"] + call["distance"] + (put["width"] + call["width"]) * 0.05
+                if best is None or score < best["score"]:
+                    best = {"put": put, "call": call, "score": score}
 
-    if best is None:
-        raise ValueError("No valid Iron Condor combination found.")
+        if best is None:
+            return None
 
-    put = best["put"]
-    call = best["call"]
-    return {
-        "short_put": float(put["short"]["strikePrice"]),
-        "long_put": float(put["long"]["strikePrice"]),
-        "short_call": float(call["short"]["strikePrice"]),
-        "long_call": float(call["long"]["strikePrice"]),
-        "short_put_premium": float(put["short"]["usablePremium"]),
-        "long_put_premium": float(put["long"]["usablePremium"]),
-        "short_call_premium": float(call["short"]["usablePremium"]),
-        "long_call_premium": float(call["long"]["usablePremium"]),
-        "put_credit": float(put["credit"]),
-        "call_credit": float(call["credit"]),
-        "put_width": float(put["width"]),
-        "call_width": float(call["width"]),
-        "total_credit": float(put["credit"] + call["credit"]),
-        "spot": spot,
-    }
+        put = best["put"]
+        call = best["call"]
+        return {
+            "short_put": float(put["short"]["strikePrice"]),
+            "long_put": float(put["long"]["strikePrice"]),
+            "short_call": float(call["short"]["strikePrice"]),
+            "long_call": float(call["long"]["strikePrice"]),
+            "short_put_premium": float(put["short"]["usablePremium"]),
+            "long_put_premium": float(put["long"]["usablePremium"]),
+            "short_call_premium": float(call["short"]["usablePremium"]),
+            "long_call_premium": float(call["long"]["usablePremium"]),
+            "put_credit": float(put["credit"]),
+            "call_credit": float(call["credit"]),
+            "put_width": float(put["width"]),
+            "call_width": float(call["width"]),
+            "total_credit": float(put["credit"] + call["credit"]),
+            "spot": spot,
+        }
+    except Exception:
+        return None
 
 
 def calculate_iron_condor_curve(prices, short_put, long_put, short_call, long_call,
@@ -296,20 +292,22 @@ def calculate_iron_condor_curve(prices, short_put, long_put, short_call, long_ca
 
 
 def load_option_chain(index):
-    with st.spinner("Fetching NSE option chain..."):
-        calls, puts, expiries, spot, pcr, expiry = get_nse_option_chain(index)
-    if calls is None or puts is None or calls.empty or puts.empty:
-        raise ValueError("NSE returned no/empty option-chain data.")
-    if spot is None or float(spot) <= 0:
-        raise ValueError("NSE returned an invalid spot price.")
-    return {
-        "calls": calls,
-        "puts": puts,
-        "expiries": expiries,
-        "spot": float(spot),
-        "pcr": pcr,
-        "expiry": expiry,
-    }
+    try:
+        with st.spinner("Fetching NSE option chain..."):
+            calls, puts, expiries, spot, pcr, expiry = get_nse_option_chain(index)
+        if calls is None or puts is None:
+            return None
+        return {
+            "calls": calls,
+            "puts": puts,
+            "expiries": expiries,
+            "spot": float(spot) if spot else 0.0,
+            "pcr": pcr,
+            "expiry": expiry,
+        }
+    except Exception as e:
+        st.warning(f"Option chain fetch failed (market may be closed): {e}")
+        return None
 
 
 # =========================================================
@@ -323,14 +321,13 @@ with st.sidebar:
     st.caption("Data sources: Yahoo Finance and NSE")
     st.divider()
     if st.button("Refresh Option Chain"):
-        try:
-            st.cache_data.clear()
-            chain = load_option_chain(index)
+        st.cache_data.clear()
+        chain = load_option_chain(index)
+        if chain:
             st.session_state["option_chain_data"] = chain
-            st.session_state.pop("iron_condor_data", None)
             st.success("Option chain refreshed.")
-        except Exception as error:
-            st.error(f"Refresh failed: {error}")
+        else:
+            st.warning("Could not load option chain (market closed or data unavailable).")
 
 
 # =========================================================
@@ -354,12 +351,17 @@ if st.button("Analyse Market", type="primary"):
         st.session_state["market_snapshot"] = snapshot
         st.session_state["market_recommendation"] = recommendation
 
-        if recommendation["strategy"] == "Iron Condor":
-            chain = load_option_chain(index)
+        # Try to load option chain + auto Iron Condor (non-blocking)
+        chain = load_option_chain(index)
+        if chain:
             st.session_state["option_chain_data"] = chain
-            ic_data = prepare_iron_condor(chain["calls"], chain["puts"], chain["spot"])
-            st.session_state["iron_condor_data"] = ic_data
-            st.success("Iron Condor structure automatically generated.")
+            if recommendation["strategy"] == "Iron Condor":
+                ic_data = prepare_iron_condor(chain["calls"], chain["puts"], chain["spot"])
+                if ic_data:
+                    st.session_state["iron_condor_data"] = ic_data
+                    st.success("Iron Condor structure automatically generated.")
+                else:
+                    st.info("Market is closed or premiums unavailable. You can enter strikes manually below.")
     except Exception as error:
         st.session_state["analysis_error"] = str(error)
 
@@ -388,26 +390,19 @@ if "analysis_error" in st.session_state:
 st.divider()
 st.header("2. NSE Option Chain")
 
-if "option_chain_data" in st.session_state:
+if "option_chain_data" in st.session_state and st.session_state["option_chain_data"]:
     chain = st.session_state["option_chain_data"]
     col1, col2, col3 = st.columns(3)
     col1.metric("Spot Price", f"{chain['spot']:,.2f}")
-    col2.metric("PCR (OI)", f"{chain['pcr']:.3f}" if chain["pcr"] is not None else "N/A")
-    col3.metric("Expiry", str(chain["expiry"]))
+    col2.metric("PCR (OI)", f"{chain['pcr']:.3f}" if chain.get("pcr") is not None else "N/A")
+    col3.metric("Expiry", str(chain.get("expiry", "N/A")))
     tab1, tab2 = st.tabs(["Calls (CE)", "Puts (PE)"])
     with tab1:
         st.dataframe(chain["calls"], use_container_width=True, hide_index=True)
     with tab2:
         st.dataframe(chain["puts"], use_container_width=True, hide_index=True)
 else:
-    st.info("Run Market Analysis. If Iron Condor is recommended, the option chain loads automatically.")
-    if st.button("Load Option Chain Manually"):
-        try:
-            chain = load_option_chain(index)
-            st.session_state["option_chain_data"] = chain
-            st.rerun()
-        except Exception as error:
-            st.error(f"Option-chain loading failed: {error}")
+    st.info("Option chain not loaded. Market may be closed. You can still use the payoff calculator with manual inputs.")
 
 
 # =========================================================
@@ -419,105 +414,106 @@ st.header("3. Strategy Payoff Calculator")
 recommendation = st.session_state.get("market_recommendation", {})
 recommended_strategy = recommendation.get("strategy", "")
 
+# Always show Iron Condor inputs when recommended (even if auto-selection failed)
 if recommended_strategy == "Iron Condor":
-    st.subheader("Iron Condor — Automatically Populated")
-    if "iron_condor_data" not in st.session_state:
-        st.warning("A valid Iron Condor could not be generated automatically.")
+    st.subheader("Iron Condor")
+
+    ic = st.session_state.get("iron_condor_data")
+    if ic:
+        st.success("Iron Condor legs auto-populated from NSE data.")
     else:
-        ic = st.session_state["iron_condor_data"]
-        st.success("Four option legs automatically selected from NSE data.")
-        st.caption("You can edit the strikes and premiums before calculating.")
+        st.warning("Auto-selection unavailable (market closed or no valid premiums). Enter values manually.")
 
-        defaults = {
-            "ic_short_put": ic["short_put"],
-            "ic_long_put": ic["long_put"],
-            "ic_short_call": ic["short_call"],
-            "ic_long_call": ic["long_call"],
-            "ic_short_put_premium": ic["short_put_premium"],
-            "ic_long_put_premium": ic["long_put_premium"],
-            "ic_short_call_premium": ic["short_call_premium"],
-            "ic_long_call_premium": ic["long_call_premium"],
-        }
-        for key, value in defaults.items():
-            if key not in st.session_state:
-                st.session_state[key] = float(value)
+    # Defaults (use auto data if available, otherwise sensible ATM-ish defaults)
+    spot = st.session_state.get("option_chain_data", {}).get("spot", 24000)
+    defaults = {
+        "ic_short_put": ic["short_put"] if ic else round(spot * 0.98 / 50) * 50,
+        "ic_long_put": ic["long_put"] if ic else round(spot * 0.96 / 50) * 50,
+        "ic_short_call": ic["short_call"] if ic else round(spot * 1.02 / 50) * 50,
+        "ic_long_call": ic["long_call"] if ic else round(spot * 1.04 / 50) * 50,
+        "ic_short_put_premium": ic["short_put_premium"] if ic else 50.0,
+        "ic_long_put_premium": ic["long_put_premium"] if ic else 20.0,
+        "ic_short_call_premium": ic["short_call_premium"] if ic else 50.0,
+        "ic_long_call_premium": ic["long_call_premium"] if ic else 20.0,
+    }
+    for key, value in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = float(value)
 
-        st.markdown("### Put Spread")
-        col1, col2 = st.columns(2)
-        with col1:
-            short_put = st.number_input("Short Put Strike", min_value=1.0, key="ic_short_put")
-            short_put_premium = st.number_input("Short Put Premium", min_value=0.0, key="ic_short_put_premium")
-        with col2:
-            long_put = st.number_input("Long Put Strike (Protective)", min_value=1.0, key="ic_long_put")
-            long_put_premium = st.number_input("Long Put Premium", min_value=0.0, key="ic_long_put_premium")
+    st.markdown("### Put Spread")
+    col1, col2 = st.columns(2)
+    with col1:
+        short_put = st.number_input("Short Put Strike", min_value=1.0, key="ic_short_put")
+        short_put_premium = st.number_input("Short Put Premium", min_value=0.0, key="ic_short_put_premium")
+    with col2:
+        long_put = st.number_input("Long Put Strike (Protective)", min_value=1.0, key="ic_long_put")
+        long_put_premium = st.number_input("Long Put Premium", min_value=0.0, key="ic_long_put_premium")
 
-        st.markdown("### Call Spread")
-        col1, col2 = st.columns(2)
-        with col1:
-            short_call = st.number_input("Short Call Strike", min_value=1.0, key="ic_short_call")
-            short_call_premium = st.number_input("Short Call Premium", min_value=0.0, key="ic_short_call_premium")
-        with col2:
-            long_call = st.number_input("Long Call Strike (Protective)", min_value=1.0, key="ic_long_call")
-            long_call_premium = st.number_input("Long Call Premium", min_value=0.0, key="ic_long_call_premium")
+    st.markdown("### Call Spread")
+    col1, col2 = st.columns(2)
+    with col1:
+        short_call = st.number_input("Short Call Strike", min_value=1.0, key="ic_short_call")
+        short_call_premium = st.number_input("Short Call Premium", min_value=0.0, key="ic_short_call_premium")
+    with col2:
+        long_call = st.number_input("Long Call Strike (Protective)", min_value=1.0, key="ic_long_call")
+        long_call_premium = st.number_input("Long Call Premium", min_value=0.0, key="ic_long_call_premium")
 
-        put_credit = short_put_premium - long_put_premium
-        call_credit = short_call_premium - long_call_premium
-        put_width = short_put - long_put
-        call_width = long_call - short_call
-        total_credit = put_credit + call_credit
-        quantity = int(lot_size) * int(lots)
+    put_credit = short_put_premium - long_put_premium
+    call_credit = short_call_premium - long_call_premium
+    put_width = short_put - long_put
+    call_width = long_call - short_call
+    total_credit = put_credit + call_credit
+    quantity = int(lot_size) * int(lots)
 
-        st.divider()
-        col1, col2, col3 = st.columns(3)
-        col1.metric("Net Put Credit", f"₹{put_credit:,.2f}")
-        col2.metric("Net Call Credit", f"₹{call_credit:,.2f}")
-        col3.metric("Total Credit", f"₹{total_credit:,.2f}")
+    st.divider()
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Net Put Credit", f"₹{put_credit:,.2f}")
+    col2.metric("Net Call Credit", f"₹{call_credit:,.2f}")
+    col3.metric("Total Credit", f"₹{total_credit:,.2f}")
 
-        if st.button("Calculate Iron Condor Payoff", type="primary"):
-            try:
-                if short_put <= long_put or long_call <= short_call or short_put >= short_call:
-                    raise ValueError("Invalid strike structure.")
-                if put_credit <= 0 or call_credit <= 0:
-                    raise ValueError("Both spreads must have positive net credit.")
-                if put_width <= 0 or call_width <= 0 or put_credit >= put_width or call_credit >= call_width:
-                    raise ValueError("Invalid wing widths or credits.")
+    if st.button("Calculate Iron Condor Payoff", type="primary"):
+        try:
+            if short_put <= long_put or long_call <= short_call or short_put >= short_call:
+                raise ValueError("Invalid strike structure.")
+            if put_credit <= 0 or call_credit <= 0:
+                raise ValueError("Both spreads must have positive net credit.")
+            if put_width <= 0 or call_width <= 0 or put_credit >= put_width or call_credit >= call_width:
+                raise ValueError("Invalid wing widths or credits.")
 
-                result = iron_condor_payoff(
-                    put_credit, call_credit, put_width, call_width,
-                    int(lot_size), int(lots)
-                )
-                max_loss_unit = max(put_width, call_width) - total_credit
-                result["max_profit"] = total_credit * quantity
-                result["max_loss"] = max_loss_unit * quantity
-                result["risk_reward"] = (
-                    result["max_profit"] / result["max_loss"]
-                    if result["max_loss"] else 0
-                )
+            result = iron_condor_payoff(
+                put_credit, call_credit, put_width, call_width,
+                int(lot_size), int(lots)
+            )
+            max_loss_unit = max(put_width, call_width) - total_credit
+            result["max_profit"] = total_credit * quantity
+            result["max_loss"] = max_loss_unit * quantity
+            result["risk_reward"] = (
+                result["max_profit"] / result["max_loss"]
+                if result["max_loss"] else 0
+            )
 
-                spot = float(st.session_state["option_chain_data"]["spot"])
-                lower_price = max(0, min(long_put, short_put) - 2 * put_width)
-                upper_price = max(long_call, short_call) + 2 * call_width
-                prices = np.linspace(lower_price, upper_price, 400)
-                pnl = calculate_iron_condor_curve(
-                    prices, short_put, long_put, short_call, long_call,
-                    put_credit, call_credit, quantity
-                )
+            lower_price = max(0, min(long_put, short_put) - 2 * put_width)
+            upper_price = max(long_call, short_call) + 2 * call_width
+            prices = np.linspace(lower_price, upper_price, 400)
+            pnl = calculate_iron_condor_curve(
+                prices, short_put, long_put, short_call, long_call,
+                put_credit, call_credit, quantity
+            )
 
-                st.session_state["strategy_result"] = result
-                st.session_state["payoff_prices"] = prices
-                st.session_state["payoff_pnl"] = pnl
-                st.session_state["payoff_spot"] = spot
-                st.session_state["current_ic_details"] = {
-                    "short_put": short_put,
-                    "long_put": long_put,
-                    "short_call": short_call,
-                    "long_call": long_call,
-                    "total_credit": total_credit,
-                    "quantity": quantity,
-                }
-                st.rerun()
-            except Exception as error:
-                st.error(f"Payoff calculation failed: {error}")
+            st.session_state["strategy_result"] = result
+            st.session_state["payoff_prices"] = prices
+            st.session_state["payoff_pnl"] = pnl
+            st.session_state["current_ic_details"] = {
+                "short_put": short_put,
+                "long_put": long_put,
+                "short_call": short_call,
+                "long_call": long_call,
+                "total_credit": total_credit,
+                "quantity": quantity,
+            }
+            st.rerun()
+        except Exception as error:
+            st.error(f"Payoff calculation failed: {error}")
 
 elif recommended_strategy == "NO TRADE":
     st.warning("Market assessment recommends NO TRADE. Wait for a clearer market setup.")
@@ -594,4 +590,4 @@ if "strategy_result" in st.session_state and "payoff_prices" in st.session_state
 st.divider()
 show_options_paper_trading()
 
-st.caption("Paper trading is simulated. Not real money. Use for practice only.")
+st.caption("Paper trading is simulated. Not real money. Use for practice only. Market closed handling improved.")
