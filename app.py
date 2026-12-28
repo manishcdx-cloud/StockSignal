@@ -92,22 +92,37 @@ def get_last_price(symbol):
     return None
 
 def close_paper_position(pos, exit_price, reason):
-    side = pos.get("Side")
-    entry = float(pos.get("Entry Price"))
+    side = pos.get("Side", "BUY")
+    entry = float(pos.get("Entry Price", 0))
+    stop_price = float(pos.get("Stop Price", 0))
     qty = int(pos.get("Qty", 0))
+    exit_price = float(exit_price)
+
     sign = 1 if side == "BUY" else -1
-    pnl = (float(exit_price) - entry) * qty * sign
-    closed = dict(pos)
-    closed.update({
-        "Exit Price": round(float(exit_price), 2),
-        "Exit Time": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"),
-        "Exit Reason": reason,
-        "Status": "CLOSED",
+    pnl = (exit_price - entry) * qty * sign
+
+    # Calculate R-multiple (consistent with paper_trading.py)
+    risk = (entry - stop_price) if side == "BUY" else (stop_price - entry)
+    r_multiple = (pnl / (risk * qty)) if risk > 0 and qty > 0 else 0.0
+
+    closed = {
+        "Symbol": pos.get("Symbol"),
+        "Side": side,
+        "Entry": round(entry, 2),
+        "Exit": round(exit_price, 2),
+        "Qty": qty,
         "P&L": round(pnl, 2),
-        "PnL": round(pnl, 2),
+        "R": round(r_multiple, 3),
         "Result": "WIN" if pnl > 0 else "LOSS",
-    })
+        "Exit Reason": reason,
+        "Entry Time": pos.get("Entry Time", "N/A"),
+        "Exit Time": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"),
+        "Strategy": pos.get("Strategy"),
+        "Mode": pos.get("Mode"),
+    }
+
     st.session_state.closed_trades.append(closed)
+    st.session_state.daily_pnl += pnl
 
 def enforce_mode_aware_paper_exits():
     if not st.session_state.paper_positions:
@@ -203,8 +218,65 @@ def plot_stock_chart(symbol, row, scan_mode):
             df_chart["EMA50"] = df_chart["Close"].ewm(span=50, adjust=False).mean()
             df_chart["EMA200"] = df_chart["Close"].ewm(span=200, adjust=False).mean()
             price_title = f"{symbol} — Daily Swing"
-        # (Rest of original chart plotting code continues here — keep your existing plotly figure logic)
-        st.info("Chart rendering logic remains the same as original. Extend as needed.")
+
+        # Build the Plotly figure (keep your original charting logic here)
+        fig = make_subplots(rows=2, cols=1, shared_xaxes=True,
+                            vertical_spacing=0.05,
+                            row_heights=[0.7, 0.3])
+
+        fig.add_trace(
+            go.Candlestick(
+                x=df_chart.index,
+                open=df_chart["Open"],
+                high=df_chart["High"],
+                low=df_chart["Low"],
+                close=df_chart["Close"],
+                name="Price"
+            ),
+            row=1, col=1
+        )
+
+        if "EMA20" in df_chart.columns:
+            fig.add_trace(
+                go.Scatter(x=df_chart.index, y=df_chart["EMA20"], name="EMA20", line=dict(color="orange")),
+                row=1, col=1
+            )
+
+        if mode != "Intraday" and scan_mode != "Intraday":
+            if "EMA50" in df_chart.columns:
+                fig.add_trace(
+                    go.Scatter(x=df_chart.index, y=df_chart["EMA50"], name="EMA50", line=dict(color="blue")),
+                    row=1, col=1
+                )
+            if "EMA200" in df_chart.columns:
+                fig.add_trace(
+                    go.Scatter(x=df_chart.index, y=df_chart["EMA200"], name="EMA200", line=dict(color="purple")),
+                    row=1, col=1
+                )
+        else:
+            if "BB_Upper" in df_chart.columns:
+                fig.add_trace(
+                    go.Scatter(x=df_chart.index, y=df_chart["BB_Upper"], name="BB Upper", line=dict(color="gray", dash="dash")),
+                    row=1, col=1
+                )
+                fig.add_trace(
+                    go.Scatter(x=df_chart.index, y=df_chart["BB_Lower"], name="BB Lower", line=dict(color="gray", dash="dash")),
+                    row=1, col=1
+                )
+
+        fig.add_trace(
+            go.Bar(x=df_chart.index, y=df_chart["Volume"], name="Volume"),
+            row=2, col=1
+        )
+
+        fig.update_layout(
+            title=price_title,
+            xaxis_rangeslider_visible=False,
+            height=700,
+            template="plotly_dark"
+        )
+        st.plotly_chart(fig, use_container_width=True)
+
     except Exception as e:
         st.error(f"Chart error: {e}")
 
@@ -229,7 +301,6 @@ else:
 
 strategy = st.selectbox("Select Strategy", options=available_strategies, index=0)
 
-# Parameter section (simplified for completeness)
 if scan_mode == "Intraday":
     timeframe = st.selectbox("Candle Timeframe", ["5m", "15m"], index=0)
     min_change = st.number_input("Minimum Change / Gap (%)", 0.5, 5.0, 1.5, 0.1)
@@ -334,17 +405,13 @@ if run_scan:
                 df = pd.DataFrame()
             else:
                 st.subheader("Candidate Backtest Results")
-                # Merge backtest results with scanned_df and calculate Shares here
-                # (Keep your original merge + Shares calculation logic)
-                df = scanned_df.copy()  # Placeholder — replace with your full merge logic
-                # Example Shares calculation:
+                df = scanned_df.copy()
                 if not df.empty:
                     df["Shares"] = df.apply(
                         lambda r: calculate_shares(r["Entry"], r["Stop Loss"], capital, risk_per_trade), axis=1
                     )
                     df = df[df["Shares"] > 0]
 
-                # Display columns
                 if scan_mode == "Intraday + Swing":
                     display_cols = ["Symbol", "Mode", "Direction", "Entry", "Stop Loss", "Target", "Shares",
                                     "Change %", "Rel Volume", "Score", "Signal"]
@@ -355,9 +422,9 @@ if run_scan:
                     display_cols = ["Symbol", "Direction", "Entry", "Stop Loss", "Target", "Shares",
                                     "Change %", "Rel Volume", "RS vs Nifty", "ATR", "Score", "Signal"]
                 display_cols = [c for c in display_cols if c in df.columns]
-                st.dataframe(df[display_cols], use_container_width=True, hide_index=True)
+                st.dataframe(df[display_cols], width="stretch", hide_index=True)
 
-                # Auto paper trade (simplified)
+                # Auto paper trade
                 if auto_paper and not df.empty:
                     existing = {p["Symbol"] for p in st.session_state.paper_positions}
                     available_slots = max_open_positions - len(st.session_state.paper_positions)
