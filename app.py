@@ -22,7 +22,6 @@ except ImportError:
 
 IST = pytz.timezone("Asia/Kolkata")
 MAX_BACKTEST_CANDIDATES = 30
-MIN_BACKTEST_TRADES = 3
 
 # ---------------------------------------------------------------------------
 # Session state
@@ -337,11 +336,16 @@ else:  # Intraday + Swing
 capital = st.number_input("Capital (₹)", 50000, 10000000, int(st.session_state.starting_capital), 50000)
 st.session_state.starting_capital = float(capital)
 
-auto_paper = st.checkbox(f"Auto Paper Trade Top {max_open_positions} on {scan_mode} Scan", value=True)
+auto_paper = st.checkbox(f"Auto Paper Trade Top {max_open_positions} on {scan_mode} Scan", value=False)
 
 st.caption(
     f"Universe: {len(nifty500_tickers)} stocks | Mode: {scan_mode} | "
     f"Strategy: {strategy} | Timeframe: {timeframe} | Daily loss limit: 2%"
+)
+st.caption(
+    "Signals are experimental, not investment advice. Backtests use the currently selected "
+    "candidates, so results are selection-biased and do not predict future win rates. "
+    "Paper entries use the displayed signal close, not a live execution price."
 )
 
 run_scan = st.button(f"Run {scan_mode} Scan + Backtest", type="primary")
@@ -361,7 +365,10 @@ if run_scan:
             dfs = []
             if scan_mode in ("Intraday", "Intraday + Swing"):
                 mc = min_change_intraday if scan_mode == "Intraday + Swing" else min_change
-                df_intra = scan_stocks(nifty500_tickers, strategy=strategy, min_change=mc, interval=timeframe)
+                df_intra = scan_stocks(
+                    nifty500_tickers, strategy=strategy, min_change=mc,
+                    interval=timeframe, stop_pct=0.8, target_r=target_r,
+                )
                 if not df_intra.empty:
                     df_intra = df_intra.copy()
                     df_intra["Mode"] = "Intraday"
@@ -380,86 +387,83 @@ if run_scan:
                     scanned_df = scanned_df.sort_values(sort_cols, ascending=False)
 
         if scanned_df.empty:
-            st.info("No stocks matched the filters.")
+            st.info("No stocks matched the filters, or sufficient market data was unavailable.")
             df = pd.DataFrame()
         else:
-            candidate_symbols = scanned_df["Symbol"].head(MAX_BACKTEST_CANDIDATES).tolist()
-            with st.spinner(f"Backtesting {len(candidate_symbols)} symbols..."):
-                if scan_mode == "Swing":
-                    backtest_summary, backtest_trades, _ = backtest_swing_strategy(
-                        candidate_symbols, days=bt_days, min_change=min_change,
-                        target_r=target_r, risk_pct=risk_per_trade, strategy=strategy,
-                        max_hold_days=max_hold_days, max_open_positions=max_open_positions,
-                        max_portfolio_risk_pct=max_portfolio_risk_pct,
-                    )
+            st.subheader("Candidate Backtest Results")
+            for mode in scanned_df["Mode"].unique():
+                symbols = scanned_df.loc[scanned_df["Mode"] == mode, "Symbol"].head(MAX_BACKTEST_CANDIDATES).tolist()
+                with st.spinner(f"Backtesting {len(symbols)} {mode.lower()} symbols..."):
+                    if mode == "Swing":
+                        mc = min_change_swing if scan_mode == "Intraday + Swing" else min_change
+                        summary, trades, _ = backtest_swing_strategy(
+                            symbols, days=bt_days, min_change=mc, target_r=target_r,
+                            risk_pct=risk_per_trade, strategy=strategy, max_hold_days=max_hold_days,
+                            max_open_positions=max_open_positions, max_portfolio_risk_pct=max_portfolio_risk_pct,
+                        )
+                    else:
+                        mc = min_change_intraday if scan_mode == "Intraday + Swing" else min_change
+                        summary, trades, _ = backtest_strategy(
+                            symbols, days=bt_days, min_change=mc, stop_pct=0.8, target_r=target_r,
+                            risk_pct=risk_per_trade, strategy=strategy, interval=timeframe, square_off=square_off,
+                            max_open_positions=max_open_positions, max_portfolio_risk_pct=max_portfolio_risk_pct,
+                        )
+                st.write(f"{mode}: {summary}")
+                if trades.empty:
+                    st.warning(f"{mode} backtest returned no trades; the signals are not validated.")
                 else:
-                    backtest_summary, backtest_trades, _ = backtest_strategy(
-                        candidate_symbols, days=bt_days, min_change=min_change,
-                        stop_pct=1.2, target_r=target_r, risk_pct=risk_per_trade,
-                        strategy=strategy, max_open_positions=max_open_positions,
-                        max_portfolio_risk_pct=max_portfolio_risk_pct,
-                    )
+                    st.dataframe(trades, width="stretch", hide_index=True)
+                if mode == "Intraday" and bt_days + 15 > 59:
+                    st.warning("Intraday history requests are capped at 59d; actual provider coverage may be shorter.")
 
-            if "error" in backtest_summary or backtest_trades.empty:
-                st.warning("Backtest could not validate setups or returned no trades.")
-                df = pd.DataFrame()
-            else:
-                st.subheader("Candidate Backtest Results")
-                df = scanned_df.copy()
-                if not df.empty:
-                    df["Shares"] = df.apply(
-                        lambda r: calculate_shares(r["Entry"], r["Stop Loss"], capital, risk_per_trade), axis=1
-                    )
-                    df = df[df["Shares"] > 0]
+            df = scanned_df.copy()
+            df["Shares"] = df.apply(
+                lambda r: calculate_shares(r["Entry"], r["Stop Loss"], capital, risk_per_trade), axis=1
+            )
+            df = df[df["Shares"] > 0]
+            display_cols = ["Symbol", "Mode", "As Of", "Direction", "Entry", "Stop Loss", "Target", "Shares",
+                            "Change %", "Rel Volume", "VWAP", "ATR", "Score", "Signal"]
+            st.dataframe(df[[c for c in display_cols if c in df.columns]], width="stretch", hide_index=True)
 
-                if scan_mode == "Intraday + Swing":
-                    display_cols = ["Symbol", "Mode", "Direction", "Entry", "Stop Loss", "Target", "Shares",
-                                    "Change %", "Rel Volume", "Score", "Signal"]
-                elif scan_mode == "Intraday":
-                    display_cols = ["Symbol", "Direction", "Entry", "Stop Loss", "Target", "Shares",
-                                    "Change %", "Rel Volume", "VWAP", "ATR", "Score", "Signal"]
-                else:
-                    display_cols = ["Symbol", "Direction", "Entry", "Stop Loss", "Target", "Shares",
-                                    "Change %", "Rel Volume", "RS vs Nifty", "ATR", "Score", "Signal"]
-                display_cols = [c for c in display_cols if c in df.columns]
-                st.dataframe(df[display_cols], width="stretch", hide_index=True)
-
-                # Auto paper trade
-                if auto_paper and not df.empty:
-                    existing = {p["Symbol"] for p in st.session_state.paper_positions}
-                    available_slots = max_open_positions - len(st.session_state.paper_positions)
-                    added = 0
-                    for _, row in df.iterrows():
-                        if added >= available_slots:
-                            break
-                        if row["Symbol"] in existing:
-                            continue
-                        position = {
-                            "Symbol": row["Symbol"],
-                            "Side": row.get("Direction", "BUY"),
-                            "Entry Price": row["Entry"],
-                            "Stop Price": row["Stop Loss"],
-                            "Target Price": row["Target"],
-                            "Qty": int(row["Shares"]),
-                            "Status": "OPEN",
-                            "Entry Time": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"),
-                            "Strategy": strategy,
-                            "Mode": row.get("Mode", scan_mode),
-                            "Timeframe": timeframe,
-                        }
-                        if position["Mode"] == "Intraday":
-                            position["Square Off Time"] = square_off.strftime("%H:%M") if square_off else "15:15"
-                            position["Max Hold Until"] = None
-                        else:
-                            position["Square Off Time"] = None
-                            if max_hold_days:
-                                max_hold_until = pd.bdate_range(start=datetime.now(IST).date(), periods=int(max_hold_days)+1)[-1]
-                                position["Max Hold Until"] = max_hold_until.strftime("%Y-%m-%d")
-                        st.session_state.paper_positions.append(position)
-                        added += 1
-                    if added:
-                        save_paper_data(st.session_state.paper_positions, st.session_state.closed_trades, st.session_state.daily_pnl)
-                        st.success(f"Added {added} paper trade(s).")
+            if auto_paper and not df.empty:
+                existing = {p["Symbol"] for p in st.session_state.paper_positions}
+                available_slots = max_open_positions - len(st.session_state.paper_positions)
+                open_risk = sum(
+                    abs(float(p["Entry Price"]) - float(p["Stop Price"])) * int(p["Qty"])
+                    for p in st.session_state.paper_positions
+                )
+                risk_budget = max(0.0, capital * max_portfolio_risk_pct / 100 - open_risk)
+                added = 0
+                for _, row in df.iterrows():
+                    if added >= available_slots:
+                        break
+                    if row["Symbol"] in existing:
+                        continue
+                    risk_per_share = abs(row["Entry"] - row["Stop Loss"])
+                    qty = min(int(row["Shares"]), int(risk_budget / risk_per_share))
+                    if qty <= 0:
+                        continue
+                    position = {
+                        "Symbol": row["Symbol"], "Side": row["Direction"], "Entry Price": row["Entry"],
+                        "Stop Price": row["Stop Loss"], "Target Price": row["Target"], "Qty": qty,
+                        "Status": "OPEN", "Entry Time": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"),
+                        "Strategy": strategy, "Mode": row["Mode"],
+                        "Timeframe": timeframe if row["Mode"] == "Intraday" else "1d",
+                    }
+                    if position["Mode"] == "Intraday":
+                        position["Square Off Time"] = square_off.strftime("%H:%M")
+                        position["Max Hold Until"] = None
+                    else:
+                        position["Square Off Time"] = None
+                        max_hold_until = pd.bdate_range(start=datetime.now(IST).date(), periods=int(max_hold_days)+1)[-1]
+                        position["Max Hold Until"] = max_hold_until.strftime("%Y-%m-%d")
+                    st.session_state.paper_positions.append(position)
+                    existing.add(row["Symbol"])
+                    risk_budget -= qty * risk_per_share
+                    added += 1
+                if added:
+                    save_paper_data(st.session_state.paper_positions, st.session_state.closed_trades, st.session_state.daily_pnl)
+                    st.success(f"Added {added} paper trade(s).")
 
 # ---------------------------------------------------------------------------
 # Paper Trading & Chart
