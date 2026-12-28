@@ -238,7 +238,7 @@ def show_paper_trading():
 
         st.dataframe(
             pd.DataFrame(open_rows),
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
 
@@ -250,6 +250,12 @@ def show_paper_trading():
         st.subheader("Performance Stats")
 
         closed_df = pd.DataFrame(closed)
+
+        # Defensive: ensure required columns exist (handles old / inconsistent records)
+        for col, default in (("R", 0.0), ("P&L", 0.0), ("Result", "LOSS")):
+            if col not in closed_df.columns:
+                closed_df[col] = default
+
         wins = len(closed_df[closed_df["Result"] == "WIN"])
         total = len(closed_df)
 
@@ -268,10 +274,8 @@ def show_paper_trading():
 
         if gross_loss > 0:
             profit_factor = gross_profit / gross_loss
-        elif gross_profit > 0:
-            profit_factor = float("inf")
         else:
-            profit_factor = 0.0
+            profit_factor = float("inf") if gross_profit > 0 else 0.0
 
         column1, column2, column3, column4 = st.columns(4)
         column1.metric("Total Trades", total)
@@ -309,7 +313,7 @@ def show_paper_trading():
 
         st.dataframe(
             closed_df[available_columns].iloc[::-1],
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
         )
 
