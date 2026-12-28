@@ -39,6 +39,15 @@ def is_nifty_bullish():
         return True
 
 
+def is_good_time():
+    """Avoid opening noise and late square-off flows."""
+    now = datetime.now(IST)
+    t = now.time()
+    start = datetime.strptime("09:30", "%H:%M").time()
+    end = datetime.strptime("15:05", "%H:%M").time()
+    return start <= t <= end
+
+
 def safe_download(ticker, period="5d", interval="5m", retries=2):
     for attempt in range(retries):
         try:
@@ -55,7 +64,7 @@ def calculate_vwap(hist):
         return None
     typical = (hist["High"] + hist["Low"] + hist["Close"]) / 3.0
     vol = hist["Volume"].replace(0, np.nan)
-    if vol.sum() == 0:
+    if vol.sum() == 0 or vol.isna().all():
         return None
     return float(((typical * vol).cumsum() / vol.cumsum()).iloc[-1])
 
@@ -107,6 +116,10 @@ def higher_timeframe_bias(hist, direction):
 def scan_stocks(tickers, strategy="Trade Guru Confluence", min_change=1.5,
                 stop_pct=0.8, interval="5m"):
     if strategy not in INTRADAY_STRATEGIES:
+        return pd.DataFrame()
+
+    # Skip scanning outside the preferred time window
+    if not is_good_time():
         return pd.DataFrame()
 
     candidates = []
@@ -186,12 +199,23 @@ def scan_stocks(tickers, strategy="Trade Guru Confluence", min_change=1.5,
                 score += 2
                 reasons.append("HTF")
 
-            if score >= 5 and abs(change_pct) >= 0.70:
+            # Stricter acceptance criteria
+            min_score = 7
+            min_rel_vol = 1.5
+
+            if (score >= min_score
+                    and abs(change_pct) >= max(min_change, 0.8)
+                    and rel_vol >= min_rel_vol):
+
+                # Regime filter
                 if proposed_dir == "BUY" and not nifty_ok:
                     continue
 
                 stop = ltp * (1 - stop_pct / 100) if proposed_dir == "BUY" else ltp * (1 + stop_pct / 100)
                 risk = abs(ltp - stop)
+                if risk / ltp < 0.004:  # skip very tight stops
+                    continue
+
                 target = ltp + risk * 2.0 if proposed_dir == "BUY" else ltp - risk * 2.0
 
                 candidates.append({
@@ -209,8 +233,15 @@ def scan_stocks(tickers, strategy="Trade Guru Confluence", min_change=1.5,
         except Exception:
             continue
 
-    return pd.DataFrame(candidates) if candidates else pd.DataFrame()
+    if not candidates:
+        return pd.DataFrame()
+
+    df = pd.DataFrame(candidates)
+    df = df.sort_values(["Score", "Rel Volume"], ascending=False).reset_index(drop=True)
+    return df
 
 
-def scan_swing_stocks(tickers, strategy="Trade Guru Confluence", min_change=2.0):
+def scan_swing_stocks(tickers, strategy="Trade Guru Confluence", min_change=2.0,
+                      target_r=2.5, **kwargs):
+    """Placeholder – keep your existing swing logic or expand later."""
     return pd.DataFrame()
