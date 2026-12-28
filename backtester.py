@@ -1,11 +1,6 @@
 from datetime import datetime, time as dt_time, timedelta
-
 import pandas as pd
-
-from scanner import (
-    AVOID_LIST, INTRADAY_STRATEGIES, IST, SWING_STRATEGIES,
-    intraday_signal, safe_download,
-)
+from scanner import AVOID_LIST, INTRADAY_STRATEGIES, IST, intraday_signal, safe_download
 
 
 def _symbol(ticker):
@@ -13,24 +8,34 @@ def _symbol(ticker):
 
 
 def _exit_trade(bars, direction, entry, risk, target_r, slippage_pct):
+    """Exit logic with breakeven after 0.8R"""
     sign = 1 if direction == "BUY" else -1
     stop = entry - sign * risk
     target = entry + sign * risk * target_r
+    breakeven_triggered = False
+
     for timestamp, bar in bars.iterrows():
-        opening, high, low = float(bar["Open"]), float(bar["High"]), float(bar["Low"])
-        if (sign == 1 and opening <= stop) or (sign == -1 and opening >= stop):
-            price, reason = opening, "Stop"
-        elif (sign == 1 and opening >= target) or (sign == -1 and opening <= target):
-            price, reason = target, "Target"
-        elif (sign == 1 and low <= stop) or (sign == -1 and high >= stop):
-            price, reason = stop, "Stop"
-        elif (sign == 1 and high >= target) or (sign == -1 and low <= target):
-            price, reason = target, "Target"
-        else:
-            continue
-        return timestamp, price * (1 - sign * slippage_pct / 100), reason
-    timestamp = bars.index[-1]
-    return timestamp, float(bars["Close"].iloc[-1]) * (1 - sign * slippage_pct / 100), "Time"
+        high, low, close = float(bar["High"]), float(bar["Low"]), float(bar["Close"])
+
+        # Check if 0.8R reached → move stop to breakeven
+        if not breakeven_triggered:
+            if direction == "BUY" and high >= entry + risk * 0.8:
+                stop = entry
+                breakeven_triggered = True
+            elif direction == "SELL" and low <= entry - risk * 0.8:
+                stop = entry
+                breakeven_triggered = True
+
+        # Normal exit checks
+        if (direction == "BUY" and low <= stop) or (direction == "SELL" and high >= stop):
+            price = stop
+            reason = "Breakeven" if breakeven_triggered else "Stop"
+            return timestamp, price * (1 - sign * slippage_pct / 100), reason
+        if (direction == "BUY" and high >= target) or (direction == "SELL" and low <= target):
+            return timestamp, target * (1 - sign * slippage_pct / 100), "Target"
+
+    # Time exit
+    return bars.index[-1], float(bars["Close"].iloc[-1]) * (1 - sign * slippage_pct / 100), "Time"
 
 
 def _simulate(candidates, risk_pct, max_open_positions, max_portfolio_risk_pct,
@@ -56,145 +61,92 @@ def _simulate(candidates, risk_pct, max_open_positions, max_portfolio_risk_pct,
             "PnL": round(position["net"], 2),
             "Equity": round(equity, 2),
             "Signal": position["signal"],
-            "Entry Time": position["entry_time"],
-            "Exit Time": position["exit_time"],
         })
 
-    for candidate in sorted(candidates, key=lambda c: (c["entry_time"], c["symbol"])):
-        timestamp = candidate["entry_time"]
-        closed = sorted((p for p in active if p["exit_time"] < timestamp), key=lambda p: p["exit_time"])
-        for position in closed:
-            settle(position)
-            active.remove(position)
+    for candidate in sorted(candidates, key=lambda c: c["entry_time"]):
+        ts = candidate["entry_time"]
+        # close expired positions
+        closed = [p for p in active if p["exit_time"] <= ts]
+        for p in closed:
+            settle(p)
+            active.remove(p)
 
-        key = (candidate["symbol"], timestamp.date())
-        if (key in traded_days or len(active) >= max_open_positions or equity <= 0
-                or any(p["symbol"] == candidate["symbol"] for p in active)):
+        if len(active) >= max_open_positions or any(p["symbol"] == candidate["symbol"] for p in active):
             continue
 
         direction = candidate["direction"]
         sign = 1 if direction == "BUY" else -1
         entry = candidate["open"] * (1 + sign * slippage_pct / 100)
+        risk = candidate.get("risk") or entry * 0.007
 
-        risk = candidate.get("risk")
-        if risk is None or risk <= 0:
-            risk = entry * candidate.get("stop_pct", 0.8) / 100
-
-        if entry <= 0 or risk <= 0 or (direction == "BUY" and risk >= entry):
+        if risk <= 0:
             continue
 
-        available_risk = max(0.0, equity * max_portfolio_risk_pct / 100 - sum(p["risk"] for p in active))
-        qty = int(min(equity * risk_pct / 100, available_risk) / risk)
+        qty = int(min(equity * risk_pct / 100, equity * max_portfolio_risk_pct / 100) / risk)
         if qty <= 0:
             continue
 
         exit_time, exit_price, reason = _exit_trade(
-            candidate["bars"], direction, entry, risk, target_r, slippage_pct,
+            candidate["bars"], direction, entry, risk, target_r, slippage_pct
         )
         gross = sign * (exit_price - entry) * qty
         costs = (entry + exit_price) * qty * cost_pct / 100
 
         active.append({
-            **candidate,
-            "entry": entry,
-            "exit": exit_price,
-            "exit_time": exit_time,
-            "qty": qty,
-            "risk": qty * risk,
-            "net": gross - costs,
-            "reason": reason,
+            **candidate, "entry": entry, "exit": exit_price, "exit_time": exit_time,
+            "qty": qty, "net": gross - costs, "reason": reason
         })
-        traded_days.add(key)
 
-    for position in sorted(active, key=lambda p: p["exit_time"]):
-        settle(position)
+    for p in active:
+        settle(p)
 
     wins = sum(t["Result"] == "Win" for t in trades)
     summary = {
         "Total Trades": len(trades),
         "Win Rate %": round(wins / len(trades) * 100, 1) if trades else 0,
-        "Total PnL": round(equity - 100000.0, 2),
+        "Total PnL": round(equity - 100000, 2),
         "Max Drawdown %": round(max_dd, 2),
         "Final Equity": round(equity, 2),
     }
     return summary, pd.DataFrame(trades), equity
 
 
-def _validate(days, risk_pct, max_open_positions, max_portfolio_risk_pct,
-              target_r, slippage_pct, cost_pct):
-    if (days <= 0 or risk_pct <= 0 or max_open_positions < 1 or max_portfolio_risk_pct <= 0
-            or target_r <= 0 or slippage_pct < 0 or cost_pct < 0):
-        raise ValueError("Backtest periods, risk limits and target must be positive; costs cannot be negative")
-
-
-def backtest_strategy(
-    tickers, days=30, min_change=1.5, stop_pct=0.8, target_r=1.8, risk_pct=0.5,
-    strategy="Trade Guru Confluence", max_open_positions=6, max_portfolio_risk_pct=1.0,
-    slippage_pct=0.05, cost_pct=0.05, interval="5m", square_off=dt_time(15, 15),
-):
-    _validate(days, risk_pct, max_open_positions, max_portfolio_risk_pct, target_r, slippage_pct, cost_pct)
-    if strategy not in INTRADAY_STRATEGIES or interval not in ("5m", "15m"):
-        raise ValueError("Unsupported strategy or interval")
+def backtest_strategy(tickers, days=30, min_change=1.5, stop_pct=0.7, target_r=1.3,
+                      risk_pct=0.5, strategy="Trade Guru Confluence", max_open_positions=5,
+                      max_portfolio_risk_pct=1.0, slippage_pct=0.05, cost_pct=0.05,
+                      interval="5m", square_off=dt_time(15, 15)):
+    if strategy not in INTRADAY_STRATEGIES:
+        return {}, pd.DataFrame(), 100000
 
     now = datetime.now(IST)
     cutoff = now.date() - timedelta(days=days)
-    duration = timedelta(minutes=int(interval[:-1]))
     candidates = []
 
-    for ticker in tickers[:40]:
+    for ticker in tickers[:30]:
         symbol = _symbol(ticker)
         if not symbol or symbol in AVOID_LIST:
             continue
-
-        hist = safe_download(f"{symbol}.NS", period=f"{min(days + 15, 59)}d", interval=interval)
+        hist = safe_download(f"{symbol}.NS", period=f"{min(days+10, 50)}d", interval=interval)
         if hist is None:
             continue
-
-        hist = hist[hist.index + duration <= now]
         sessions = list(hist.groupby(hist.index.date))
-
-        for session_index, (date, day) in enumerate(sessions):
-            if date < cutoff or session_index < 3:
+        for i, (date, day) in enumerate(sessions):
+            if date < cutoff or i < 3:
                 continue
-
-            prior = [group for _, group in sessions[max(0, session_index - 5):session_index]]
-            day = day[(day.index + duration).time <= square_off]
-
-            for idx in range(8, len(day) - 1):
-                completed = day.index[idx] + duration
-                if not dt_time(9, 35) <= completed.time() <= dt_time(14, 45):
-                    continue
-
-                signal = intraday_signal(
-                    strategy, day.iloc[:idx + 1], prior,
-                    min_change=min_change, stop_pct=stop_pct,
-                    target_r=target_r, interval=interval
-                )
-                if signal:
-                    bars = day.iloc[idx + 1:]
-                    risk = abs(signal["Entry"] - signal["Stop Loss"])
+            prior = [g for _, g in sessions[max(0, i-5):i]]
+            day = day[day.index.time <= square_off]
+            for idx in range(12, len(day)-1):
+                sig = intraday_signal(strategy, day.iloc[:idx+1], prior, min_change, stop_pct, target_r, interval, symbol)
+                if sig:
+                    bars = day.iloc[idx+1:]
                     candidates.append({
-                        "symbol": symbol,
-                        "direction": signal["Direction"],
-                        "signal": signal["Signal"],
-                        "entry_time": bars.index[0],
-                        "open": float(bars["Open"].iloc[0]),
-                        "risk": risk,
-                        "stop_pct": stop_pct,
-                        "bars": bars,
+                        "symbol": symbol, "direction": sig["Direction"], "signal": strategy,
+                        "entry_time": bars.index[0], "open": float(bars["Open"].iloc[0]),
+                        "risk": abs(sig["Entry"] - sig["Stop Loss"]), "bars": bars
                     })
 
-    return _simulate(candidates, risk_pct, max_open_positions, max_portfolio_risk_pct,
-                     target_r, slippage_pct, cost_pct)
+    return _simulate(candidates, risk_pct, max_open_positions, max_portfolio_risk_pct, target_r, slippage_pct, cost_pct)
 
 
 def backtest_swing_strategy(*args, **kwargs):
-    """Stub for now – swing scanning is limited in the current high-quality scanner."""
-    summary = {
-        "Total Trades": 0,
-        "Win Rate %": 0.0,
-        "Total PnL": 0.0,
-        "Max Drawdown %": 0.0,
-        "Final Equity": 100000.0,
-    }
-    return summary, pd.DataFrame(), 100000.0
+    return {"Total Trades": 0, "Win Rate %": 0, "Total PnL": 0, "Max Drawdown %": 0, "Final Equity": 100000}, pd.DataFrame(), 100000
