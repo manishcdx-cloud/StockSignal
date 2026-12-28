@@ -4,7 +4,7 @@ import pandas as pd
 
 from scanner import (
     AVOID_LIST, INTRADAY_STRATEGIES, IST, SWING_STRATEGIES,
-    intraday_signal, safe_download, swing_signal,
+    intraday_signal, safe_download,
 )
 
 
@@ -76,7 +76,6 @@ def _simulate(candidates, risk_pct, max_open_positions, max_portfolio_risk_pct,
         sign = 1 if direction == "BUY" else -1
         entry = candidate["open"] * (1 + sign * slippage_pct / 100)
 
-        # Prefer ATR-based risk from signal when available
         risk = candidate.get("risk")
         if risk is None or risk <= 0:
             risk = entry * candidate.get("stop_pct", 0.8) / 100
@@ -161,7 +160,7 @@ def backtest_strategy(
             prior = [group for _, group in sessions[max(0, session_index - 5):session_index]]
             day = day[(day.index + duration).time <= square_off]
 
-            for idx in range(8, len(day) - 1):  # Need more bars for EMA/RSI/ADX
+            for idx in range(8, len(day) - 1):
                 completed = day.index[idx] + duration
                 if not dt_time(9, 35) <= completed.time() <= dt_time(14, 45):
                     continue
@@ -173,7 +172,6 @@ def backtest_strategy(
                 )
                 if signal:
                     bars = day.iloc[idx + 1:]
-                    # Pass ATR-based risk if available
                     risk = abs(signal["Entry"] - signal["Stop Loss"])
                     candidates.append({
                         "symbol": symbol,
@@ -190,7 +188,13 @@ def backtest_strategy(
                      target_r, slippage_pct, cost_pct)
 
 
-# Keep swing backtester mostly as-is (or expand later)
 def backtest_swing_strategy(*args, **kwargs):
-    # Placeholder – your existing swing logic can stay here
-    return {"Total Trades": 0, "Win Rate %": 0, "Total PnL": 0, "Max Drawdown %": 0, "Final Equity": 100000}, pd.DataFrame(), 100000
+    """Stub for now – swing scanning is limited in the current high-quality scanner."""
+    summary = {
+        "Total Trades": 0,
+        "Win Rate %": 0.0,
+        "Total PnL": 0.0,
+        "Max Drawdown %": 0.0,
+        "Final Equity": 100000.0,
+    }
+    return summary, pd.DataFrame(), 100000.0
