@@ -17,12 +17,10 @@ STRATEGY_TAGS = {
     "ORB 30min + VWAP": "intraday",
     "Previous Day High/Low Breakout": "intraday",
     "Gap & Go": "intraday",
-    "Swing EMA Stack + Momentum": "swing",
-    "Swing Pullback to 20 EMA": "swing",
 }
 
-INTRADAY_STRATEGIES = [s for s, tag in STRATEGY_TAGS.items() if tag in ("intraday", "hybrid")]
-SWING_STRATEGIES = [s for s, tag in STRATEGY_TAGS.items() if tag in ("swing", "hybrid")]
+INTRADAY_STRATEGIES = list(STRATEGY_TAGS.keys())
+SWING_STRATEGIES = []
 
 AVOID_LIST = {
     "YESBANK", "IDEA", "SUZLON", "JPPOWER", "RPOWER", "GTLINFRA",
@@ -36,20 +34,15 @@ def safe_download(ticker, period="5d", interval="5m", retries=2):
             data = yf.Ticker(ticker).history(period=period, interval=interval, auto_adjust=True)
             if data is not None and not data.empty:
                 cols = ["Open", "High", "Low", "Close", "Volume"]
-                if (set(cols).issubset(data.columns)
-                        and np.isfinite(data[cols].to_numpy()).all()
-                        and (data[cols[:4]] > 0).all().all()
-                        and (data["Volume"] >= 0).all()
-                        and (data["High"] >= data["Low"]).all()):
+                if set(cols).issubset(data.columns) and np.isfinite(data[cols].to_numpy()).all():
                     if data.index.tz is None:
                         data = data.tz_localize(IST)
                     else:
                         data = data.tz_convert(IST)
                     return data.sort_index()
-        except Exception as exc:
-            logger.warning("Download failed for %s: %s", ticker, exc)
+        except Exception:
             if attempt + 1 < retries:
-                time.sleep(0.5)
+                time.sleep(0.4)
     return None
 
 
@@ -60,83 +53,92 @@ def calculate_vwap(df):
 
 def calculate_rsi(series, period=14):
     delta = series.diff()
-    gain = delta.where(delta > 0, 0).rolling(period).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(period).mean()
-    rs = gain / loss
+    gain = delta.clip(lower=0).rolling(period).mean()
+    loss = (-delta.clip(upper=0)).rolling(period).mean()
+    rs = gain / (loss + 1e-9)
     return 100 - (100 / (1 + rs))
 
 
 def calculate_adx(df, period=14):
     high, low, close = df["High"], df["Low"], df["Close"]
-    plus_dm = high.diff()
-    minus_dm = low.diff()
-    plus_dm[plus_dm < 0] = 0
-    minus_dm[minus_dm > 0] = 0
+    plus_dm = high.diff().clip(lower=0)
+    minus_dm = (-low.diff()).clip(lower=0)
     tr = pd.concat([high - low, (high - close.shift()).abs(), (low - close.shift()).abs()], axis=1).max(axis=1)
     atr = tr.rolling(period).mean()
     plus_di = 100 * (plus_dm.rolling(period).mean() / atr)
-    minus_di = 100 * (minus_dm.abs().rolling(period).mean() / atr)
-    dx = (abs(plus_di - minus_di) / (plus_di + minus_di)) * 100
+    minus_di = 100 * (minus_dm.rolling(period).mean() / atr)
+    dx = (abs(plus_di - minus_di) / (plus_di + minus_di + 1e-9)) * 100
     return dx.rolling(period).mean()
 
 
 def is_nifty_bullish():
     try:
-        nifty = yf.Ticker("^NSEI").history(period="40d", interval="1d", auto_adjust=True)
-        if nifty.empty or len(nifty) < 21:
+        nifty = yf.Ticker("^NSEI").history(period="30d", interval="1d", auto_adjust=True)
+        if len(nifty) < 15:
             return None
-        close = nifty["Close"]
-        ema9 = close.ewm(span=9).mean().iloc[-1]
-        ema21 = close.ewm(span=21).mean().iloc[-1]
+        ema9 = nifty["Close"].ewm(span=9).mean().iloc[-1]
+        ema21 = nifty["Close"].ewm(span=21).mean().iloc[-1]
         return ema9 > ema21
     except Exception:
         return None
 
 
-def calculate_relative_volume(today_hist, full_hist):
-    if today_hist.empty:
-        return None
-    cutoff = today_hist.index[-1].time()
-    prior = full_hist[full_hist.index.date < today_hist.index[0].date()]
-    volumes = []
-    for _, day in prior.groupby(prior.index.date):
-        comparable = day[day.index.time <= cutoff]
-        if len(comparable) >= 3 and np.isfinite(comparable["Volume"]).all():
-            volumes.append(comparable["Volume"].sum())
-    if len(volumes) < 3:
-        return None
-    avg = np.mean(volumes[-5:])
-    if avg <= 0:
-        return None
-    return float(today_hist["Volume"].sum() / avg)
+def relative_strength_vs_nifty(symbol, direction):
+    try:
+        stock = safe_download(f"{symbol}.NS", period="5d", interval="5m")
+        nifty = safe_download("^NSEI", period="5d", interval="5m")
+        if stock is None or nifty is None or len(stock) < 10 or len(nifty) < 10:
+            return True  # don't block if data missing
+        stock_ret = (stock["Close"].iloc[-1] / stock["Close"].iloc[0] - 1) * 100
+        nifty_ret = (nifty["Close"].iloc[-1] / nifty["Close"].iloc[0] - 1) * 100
+        if direction == "BUY":
+            return stock_ret > nifty_ret
+        else:
+            return stock_ret < nifty_ret
+    except Exception:
+        return True
 
 
-def intraday_signal(strategy, day, prior_days, min_change=1.5, stop_pct=0.8,
-                    target_r=1.8, interval="5m"):
-    """High-quality confluence signal generator"""
-    if strategy not in INTRADAY_STRATEGIES or len(day) < 8 or len(prior_days) < 3:
+def higher_timeframe_aligned(symbol, direction, interval="5m"):
+    try:
+        htf = "15m" if interval == "5m" else "30m"
+        hist = safe_download(f"{symbol}.NS", period="10d", interval=htf)
+        if hist is None or len(hist) < 25:
+            return False
+        ema9 = hist["Close"].ewm(span=9).mean().iloc[-1]
+        ema21 = hist["Close"].ewm(span=21).mean().iloc[-1]
+        close = hist["Close"].iloc[-1]
+        if direction == "BUY":
+            return ema9 > ema21 and close > ema21
+        return ema9 < ema21 and close < ema21
+    except Exception:
+        return False
+
+
+def is_good_trading_time(ts):
+    t = ts.time()
+    return (dt_time(9, 45) <= t <= dt_time(11, 30)) or (dt_time(13, 45) <= t <= dt_time(14, 45))
+
+
+def intraday_signal(strategy, day, prior_days, min_change=1.5, stop_pct=0.7,
+                    target_r=1.3, interval="5m", symbol=None):
+    if len(day) < 12 or not is_good_trading_time(day.index[-1]):
         return None
 
-    last = day.iloc[-1]
-    close = float(last["Close"])
+    close = float(day["Close"].iloc[-1])
     open_price = float(day["Open"].iloc[0])
-    if close <= 0 or open_price <= 0:
-        return None
-
     change = (close / open_price - 1) * 100
-    if abs(change) < min_change or abs(change) > 7.5:
+    if abs(change) < min_change or abs(change) > 6:
         return None
 
     direction = "BUY" if change > 0 else "SELL"
     sign = 1 if direction == "BUY" else -1
 
-    # --- Core Filters ---
-    vwap_series = calculate_vwap(day)
-    vwap = float(vwap_series.iloc[-1])
+    # Core filters
+    vwap = float(calculate_vwap(day).iloc[-1])
     if sign * (close - vwap) <= 0:
         return None
 
-    # EMA alignment
     ema9 = day["Close"].ewm(span=9).mean().iloc[-1]
     ema21 = day["Close"].ewm(span=21).mean().iloc[-1]
     if direction == "BUY" and not (ema9 > ema21 and close > ema21):
@@ -144,74 +146,48 @@ def intraday_signal(strategy, day, prior_days, min_change=1.5, stop_pct=0.8,
     if direction == "SELL" and not (ema9 < ema21 and close < ema21):
         return None
 
-    # Relative Volume
-    relvol = calculate_relative_volume(day, pd.concat(prior_days + [day]))
-    if relvol is None or relvol < 1.5:
+    if symbol and not higher_timeframe_aligned(symbol, direction, interval):
         return None
 
-    # RSI
+    if symbol and not relative_strength_vs_nifty(symbol, direction):
+        return None
+
+    relvol = (day["Volume"].sum() / (day["Volume"].mean() * len(day))) if day["Volume"].mean() > 0 else 0
+    # Better RVOL calculation using prior days if available
+    if len(prior_days) >= 2:
+        prior_vols = [d["Volume"].sum() for d in prior_days[-3:]]
+        if np.mean(prior_vols) > 0:
+            relvol = day["Volume"].sum() / np.mean(prior_vols)
+    if relvol < 1.8:
+        return None
+
     rsi = calculate_rsi(day["Close"]).iloc[-1]
-    if direction == "BUY" and rsi < 55:
-        return None
-    if direction == "SELL" and rsi > 45:
+    if (direction == "BUY" and rsi < 58) or (direction == "SELL" and rsi > 42):
         return None
 
-    # ADX (trend strength)
     adx = calculate_adx(day).iloc[-1]
-    if pd.isna(adx) or adx < 18:
+    if pd.isna(adx) or adx < 20:
         return None
 
-    # Candle strength
-    candle_range = float(last["High"] - last["Low"])
-    body = abs(close - float(last["Open"]))
-    if candle_range <= 0 or body / candle_range < 0.45:
+    body_ratio = abs(close - day["Open"].iloc[-1]) / (day["High"].iloc[-1] - day["Low"].iloc[-1] + 1e-9)
+    if body_ratio < 0.55:
         return None
 
-    # Momentum continuation
-    if sign * (close - float(day["Close"].iloc[-2])) <= 0:
-        return None
-
-    # Nifty regime filter
     nifty_bull = is_nifty_bullish()
     if nifty_bull is not None:
-        if direction == "BUY" and not nifty_bull:
-            return None
-        if direction == "SELL" and nifty_bull:
+        if (direction == "BUY" and not nifty_bull) or (direction == "SELL" and nifty_bull):
             return None
 
-    # Strategy-specific conditions
-    previous = prior_days[-1]
-    prior_close = float(previous["Close"].iloc[-1])
-    pd_high = previous["High"].max()
-    pd_low = previous["Low"].min()
-
-    def breaks_orb(minutes):
-        bars = minutes // (15 if interval == "15m" else 5)
-        if len(day) <= bars:
-            return False
-        orb = day.iloc[:bars]
-        level = orb["High"].max() if direction == "BUY" else orb["Low"].min()
-        return sign * (close - level) > 0
-
-    conditions = {
-        "Trade Guru Confluence": breaks_orb(15) and sign * (close - (pd_high if direction == "BUY" else pd_low)) > 0,
-        "Momentum + VWAP": True,  # already filtered above
-        "ORB 15min": breaks_orb(15),
-        "ORB 30min + VWAP": breaks_orb(30),
-        "Previous Day High/Low Breakout": sign * (close - (pd_high if direction == "BUY" else pd_low)) > 0,
-        "Gap & Go": ((open_price / prior_close - 1) * 100 * sign >= 0.6) and breaks_orb(15),
-    }
-
-    if not conditions.get(strategy, False):
+    # Simple strategy gate
+    if strategy not in INTRADAY_STRATEGIES:
         return None
 
-    # Stop & Target (ATR preferred, fallback to %)
     atr = (day["High"] - day["Low"]).rolling(14).mean().iloc[-1]
-    risk = atr * 1.2 if not pd.isna(atr) and atr > 0 else close * stop_pct / 100
+    risk = atr if not pd.isna(atr) and atr > 0 else close * stop_pct / 100
     stop = close - sign * risk
     target = close + sign * risk * target_r
 
-    score = round(abs(change) * 1.2 + relvol * 1.5 + (adx / 10) + (rsi / 20), 2)
+    score = round(relvol * 2.2 + adx / 7 + abs(change) * 0.8 + rsi / 12, 2)
 
     return {
         "Direction": direction,
@@ -220,7 +196,6 @@ def intraday_signal(strategy, day, prior_days, min_change=1.5, stop_pct=0.8,
         "Target": round(target, 2),
         "Change %": round(change, 2),
         "Rel Volume": round(relvol, 2),
-        "VWAP": round(vwap, 2),
         "RSI": round(rsi, 1),
         "ADX": round(adx, 1),
         "Score": score,
@@ -229,58 +204,31 @@ def intraday_signal(strategy, day, prior_days, min_change=1.5, stop_pct=0.8,
 
 
 def scan_stocks(tickers, strategy="Trade Guru Confluence", min_change=1.5,
-                stop_pct=0.8, interval="5m"):
-    """Main scanner used by app.py"""
-    if strategy not in INTRADAY_STRATEGIES:
-        return pd.DataFrame()
-
+                stop_pct=0.7, interval="5m"):
     candidates = []
-    period = "5d" if interval == "5m" else "10d"
-
     for ticker in tickers:
-        try:
-            symbol = str(ticker).replace(".NS", "").strip()
-            if not symbol or symbol in AVOID_LIST:
-                continue
-
-            hist = safe_download(f"{symbol}.NS", period=period, interval=interval)
-            if hist is None or hist.empty:
-                continue
-
-            sessions = list(hist.groupby(hist.index.date))
-            if len(sessions) < 4:
-                continue
-
-            date, day = sessions[-1]
-            prior = [s[1] for s in sessions[-6:-1]]
-
-            # Only consider completed bars in trading window
-            now = datetime.now(IST)
-            if now.date() == date:
-                day = day[day.index.time <= now.time()]
-
-            if len(day) < 8:
-                continue
-
-            signal = intraday_signal(strategy, day, prior, min_change, stop_pct, target_r=1.8, interval=interval)
-            if signal:
-                signal["Symbol"] = symbol
-                signal["As Of"] = day.index[-1].strftime("%H:%M")
-                candidates.append(signal)
-
-        except Exception as e:
-            logger.debug("Error scanning %s: %s", ticker, e)
+        symbol = str(ticker).replace(".NS", "").strip()
+        if not symbol or symbol in AVOID_LIST:
             continue
+        hist = safe_download(f"{symbol}.NS", period="5d", interval=interval)
+        if hist is None or hist.empty:
+            continue
+        sessions = list(hist.groupby(hist.index.date))
+        if len(sessions) < 3:
+            continue
+        _, day = sessions[-1]
+        prior = [s[1] for s in sessions[-5:-1]]
+        signal = intraday_signal(strategy, day, prior, min_change, stop_pct, 1.3, interval, symbol)
+        if signal:
+            signal["Symbol"] = symbol
+            candidates.append(signal)
 
     if not candidates:
         return pd.DataFrame()
 
-    df = pd.DataFrame(candidates)
-    return df.sort_values("Score", ascending=False).reset_index(drop=True)
+    df = pd.DataFrame(candidates).sort_values("Score", ascending=False)
+    return df.head(5).reset_index(drop=True)   # Only top 5
 
 
-# Swing functions can remain as-is or be enhanced similarly
-# (left minimal here for compatibility)
-def scan_swing_stocks(tickers, strategy="Swing EMA Stack + Momentum", min_change=2.0):
-    # Existing swing logic can stay; focus was on intraday high-win-rate
+def scan_swing_stocks(*args, **kwargs):
     return pd.DataFrame()
