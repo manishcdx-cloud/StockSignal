@@ -7,25 +7,26 @@ from datetime import datetime
 
 IST = pytz.timezone("Asia/Kolkata")
 
+# Cleaned strategy list — only higher-edge options
 STRATEGY_TAGS = {
     "Trade Guru Confluence": "hybrid",
     "Momentum + VWAP": "hybrid",
     "ORB 15min": "intraday",
     "ORB 30min + VWAP": "intraday",
     "Previous Day High/Low Breakout": "intraday",
-    "Narrow CPR Breakout": "intraday",
     "Gap & Go": "intraday",
-    "RSI Divergence + BB Squeeze": "hybrid",
-    "EMA Crossover (20/50)": "hybrid",
-    "Supertrend": "hybrid",
-    "MACD Crossover": "hybrid",
-    "Volume Breakout": "hybrid",
     "Swing EMA Stack + Relative Strength": "swing",
     "Swing Pullback to 20 EMA": "swing",
 }
 
 INTRADAY_STRATEGIES = [s for s, tag in STRATEGY_TAGS.items() if tag in ("intraday", "hybrid")]
 SWING_STRATEGIES = [s for s, tag in STRATEGY_TAGS.items() if tag in ("swing", "hybrid")]
+
+# Simple avoid list (illiquid / problematic names — expand as needed)
+AVOID_LIST = {
+    "YESBANK", "IDEA", "SUZLON", "JPPOWER", "RPOWER", "GTLINFRA",
+    "SPICEJET", "AMARAJABAT",  # add more low-liquidity names
+}
 
 
 def is_nifty_bullish():
@@ -39,23 +40,33 @@ def is_nifty_bullish():
         return True
 
 
+def get_nifty_change():
+    try:
+        nifty = yf.download("^NSEI", period="5d", interval="1d", progress=False, auto_adjust=True)
+        if nifty.empty or len(nifty) < 2:
+            return 0.0
+        return float((nifty["Close"].iloc[-1] / nifty["Close"].iloc[-2] - 1) * 100)
+    except Exception:
+        return 0.0
+
+
 def is_good_time():
-    """Avoid opening noise and late square-off flows."""
+    """Time-of-day quality tiers. Best windows only."""
     now = datetime.now(IST)
     t = now.time()
-    start = datetime.strptime("09:30", "%H:%M").time()
-    end = datetime.strptime("15:05", "%H:%M").time()
-    return start <= t <= end
+    morning = datetime.strptime("09:35", "%H:%M").time() <= t <= datetime.strptime("11:30", "%H:%M").time()
+    afternoon = datetime.strptime("13:30", "%H:%M").time() <= t <= datetime.strptime("14:45", "%H:%M").time()
+    return morning or afternoon
 
 
 def safe_download(ticker, period="5d", interval="5m", retries=2):
-    for attempt in range(retries):
+    for _ in range(retries):
         try:
             data = yf.Ticker(ticker).history(period=period, interval=interval, auto_adjust=True)
             if data is not None and not data.empty and len(data) >= 5:
                 return data
         except Exception:
-            time.sleep(0.5)
+            time.sleep(0.4)
     return None
 
 
@@ -102,13 +113,17 @@ def get_previous_day_levels(symbol):
 
 
 def higher_timeframe_bias(hist, direction):
+    """Multi-timeframe confirmation using EMA stack."""
     try:
-        if len(hist) < 25:
+        if len(hist) < 30:
             return False
         close = hist["Close"]
-        ema9 = close.ewm(span=9).mean().iloc[-1]
-        ema21 = close.ewm(span=21).mean().iloc[-1]
-        return (ema9 > ema21) if direction == "BUY" else (ema9 < ema21)
+        ema9 = close.ewm(span=9, adjust=False).mean().iloc[-1]
+        ema21 = close.ewm(span=21, adjust=False).mean().iloc[-1]
+        price = close.iloc[-1]
+        if direction == "BUY":
+            return ema9 > ema21 and price > ema21
+        return ema9 < ema21 and price < ema21
     except Exception:
         return False
 
@@ -118,19 +133,19 @@ def scan_stocks(tickers, strategy="Trade Guru Confluence", min_change=1.5,
     if strategy not in INTRADAY_STRATEGIES:
         return pd.DataFrame()
 
-    # Skip scanning outside the preferred time window
     if not is_good_time():
         return pd.DataFrame()
 
     candidates = []
     bar_minutes = 15 if interval == "15m" else 5
     nifty_ok = is_nifty_bullish()
+    nifty_change = get_nifty_change()
     period = "5d" if interval == "5m" else "10d"
 
     for ticker in tickers:
         try:
-            symbol = str(ticker).replace(".NS", "").strip()
-            if not symbol:
+            symbol = str(ticker).replace(".NS", "").strip().upper()
+            if not symbol or symbol in AVOID_LIST:
                 continue
 
             full_hist = safe_download(f"{symbol}.NS", period=period, interval=interval)
@@ -153,6 +168,10 @@ def scan_stocks(tickers, strategy="Trade Guru Confluence", min_change=1.5,
                 continue
 
             change_pct = (ltp - open_p) / open_p * 100
+            # Skip extreme gaps that often reverse (simple avoid filter)
+            if abs(change_pct) > 8.0:
+                continue
+
             rel_vol = calculate_relative_volume(today_hist, full_hist)
             vwap = calculate_vwap(today_hist)
             if vwap is None:
@@ -166,16 +185,24 @@ def scan_stocks(tickers, strategy="Trade Guru Confluence", min_change=1.5,
             reasons = []
             proposed_dir = "BUY" if change_pct > 0 else "SELL"
 
-            if abs(change_pct) >= max(min_change * 0.75, 0.70):
+            # Relative strength vs Nifty (sector/market proxy)
+            rs = change_pct - nifty_change
+            if (proposed_dir == "BUY" and rs > 0.5) or (proposed_dir == "SELL" and rs < -0.5):
+                score += 2
+                reasons.append("RS")
+
+            if abs(change_pct) >= max(min_change * 0.75, 0.8):
                 score += 2
                 reasons.append("Momentum")
 
-            if rel_vol >= 1.8:
-                score += 2
+            if rel_vol >= 2.0:
+                score += 3
                 reasons.append("High RelVol")
-            elif rel_vol >= 1.3:
-                score += 1
+            elif rel_vol >= 1.5:
+                score += 2
                 reasons.append("RelVol")
+            else:
+                continue  # enforce strong volume
 
             if (change_pct > 0 and above_vwap) or (change_pct < 0 and not above_vwap):
                 score += 2
@@ -199,37 +226,37 @@ def scan_stocks(tickers, strategy="Trade Guru Confluence", min_change=1.5,
                 score += 2
                 reasons.append("HTF")
 
-            # Stricter acceptance criteria
-            min_score = 7
-            min_rel_vol = 1.5
+            # Stricter final gate
+            min_score = 8
+            if score < min_score:
+                continue
 
-            if (score >= min_score
-                    and abs(change_pct) >= max(min_change, 0.8)
-                    and rel_vol >= min_rel_vol):
+            # Market regime gate
+            if proposed_dir == "BUY" and not nifty_ok:
+                continue
 
-                # Regime filter
-                if proposed_dir == "BUY" and not nifty_ok:
-                    continue
+            stop = ltp * (1 - stop_pct / 100) if proposed_dir == "BUY" else ltp * (1 + stop_pct / 100)
+            risk = abs(ltp - stop)
+            if risk / ltp < 0.004:
+                continue
 
-                stop = ltp * (1 - stop_pct / 100) if proposed_dir == "BUY" else ltp * (1 + stop_pct / 100)
-                risk = abs(ltp - stop)
-                if risk / ltp < 0.004:  # skip very tight stops
-                    continue
+            target = ltp + risk * 2.0 if proposed_dir == "BUY" else ltp - risk * 2.0
+            risk_adjusted = round(score / (risk / ltp * 100 + 0.1), 2)
 
-                target = ltp + risk * 2.0 if proposed_dir == "BUY" else ltp - risk * 2.0
-
-                candidates.append({
-                    "Symbol": symbol,
-                    "LTP": round(ltp, 2),
-                    "Change %": round(change_pct, 2),
-                    "Rel Volume": round(rel_vol, 2),
-                    "Signal": " + ".join(reasons),
-                    "Direction": proposed_dir,
-                    "Entry": round(ltp, 2),
-                    "Stop Loss": round(stop, 2),
-                    "Target": round(target, 2),
-                    "Score": score,
-                })
+            candidates.append({
+                "Symbol": symbol,
+                "LTP": round(ltp, 2),
+                "Change %": round(change_pct, 2),
+                "Rel Volume": round(rel_vol, 2),
+                "RS vs Nifty": round(rs, 2),
+                "Signal": " + ".join(reasons),
+                "Direction": proposed_dir,
+                "Entry": round(ltp, 2),
+                "Stop Loss": round(stop, 2),
+                "Target": round(target, 2),
+                "Score": score,
+                "Risk Adj Score": risk_adjusted,
+            })
         except Exception:
             continue
 
@@ -237,11 +264,12 @@ def scan_stocks(tickers, strategy="Trade Guru Confluence", min_change=1.5,
         return pd.DataFrame()
 
     df = pd.DataFrame(candidates)
-    df = df.sort_values(["Score", "Rel Volume"], ascending=False).reset_index(drop=True)
+    # Risk-adjusted ranking
+    df = df.sort_values(["Risk Adj Score", "Score", "Rel Volume"], ascending=False).reset_index(drop=True)
     return df
 
 
 def scan_swing_stocks(tickers, strategy="Trade Guru Confluence", min_change=2.0,
                       target_r=2.5, **kwargs):
-    """Placeholder – keep your existing swing logic or expand later."""
+    """Placeholder — replace with your original swing logic if needed."""
     return pd.DataFrame()
