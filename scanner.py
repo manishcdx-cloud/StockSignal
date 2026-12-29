@@ -88,10 +88,14 @@ def calculate_vwap(df):
     typical = (df["High"] + df["Low"] + df["Close"]) / 3
     return (typical * df["Volume"]).cumsum() / df["Volume"].cumsum()
 
-def intraday_signal(day, min_change=1.0, stop_pct=0.7, target_r=1.3, strategy=None, symbol=None):
-    """Compatible signature for both scanner and backtester."""
-    if len(day) < 6:
+def intraday_signal(day=None, min_change=1.0, stop_pct=0.7, target_r=1.3, strategy=None, symbol=None, *args, **kwargs):
+    """Flexible signature that works with both scanner and backtester."""
+    # Handle cases where backtester passes arguments in different order
+    if day is None and args:
+        day = args[0]
+    if not isinstance(day, pd.DataFrame) or len(day) < 6:
         return None
+
     close = float(day["Close"].iloc[-1])
     open_price = float(day["Open"].iloc[0])
     change = (close / open_price - 1) * 100
