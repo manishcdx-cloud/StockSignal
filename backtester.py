@@ -1,6 +1,6 @@
 from datetime import datetime, time as dt_time, timedelta
 import pandas as pd
-from scanner import AVOID_LIST, INTRADAY_STRATEGIES, IST, intraday_signal
+from scanner import AVOID_LIST, INTRADAY_STRATEGIES, IST, intraday_signal, safe_download
 
 
 def _symbol(ticker):
