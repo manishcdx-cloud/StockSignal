@@ -20,7 +20,12 @@ STRATEGY_TAGS = {
 INTRADAY_STRATEGIES = list(STRATEGY_TAGS.keys())
 SWING_STRATEGIES = ["Swing EMA Stack + Momentum"]
 
-def batch_download(symbols, period="5d", interval="5m", batch_size=25):
+AVOID_LIST = {
+    "YESBANK", "IDEA", "SUZLON", "JPPOWER", "RPOWER", "GTLINFRA",
+    "SPICEJET", "AMARAJABAT",
+}
+
+def batch_download(symbols, period="5d", interval="5m", batch_size=20):
     """Download in small batches to reduce rate-limit issues."""
     if not symbols:
         return {}
@@ -53,10 +58,10 @@ def batch_download(symbols, period="5d", interval="5m", batch_size=25):
                                 df = df.tz_convert(IST)
                             result[sym] = df
         except Exception:
-            pass  # continue with next batch
+            pass
 
         progress.progress(min((i + batch_size) / total, 1.0), text=f"Downloaded {min(i + batch_size, total)}/{total}")
-        time.sleep(0.8)  # small pause between batches
+        time.sleep(0.6)
 
     progress.empty()
     return result
@@ -65,7 +70,8 @@ def calculate_vwap(df):
     typical = (df["High"] + df["Low"] + df["Close"]) / 3
     return (typical * df["Volume"]).cumsum() / df["Volume"].cumsum()
 
-def intraday_signal(day, min_change=1.0, stop_pct=0.7, target_r=1.3):
+def intraday_signal(day, min_change=1.0, stop_pct=0.7, target_r=1.3, strategy=None, symbol=None):
+    """Compatible signature for both scanner and backtester."""
     if len(day) < 6:
         return None
     close = float(day["Close"].iloc[-1])
@@ -100,14 +106,13 @@ def intraday_signal(day, min_change=1.0, stop_pct=0.7, target_r=1.3):
         "Target": round(target, 2),
         "Change %": round(change, 2),
         "Score": round(abs(change) * 1.5, 2),
-        "Signal": "Momentum + VWAP",
+        "Signal": strategy or "Momentum + VWAP",
     }
 
 def scan_stocks(tickers, strategy="Momentum + VWAP", min_change=1.0,
                 stop_pct=0.7, interval="5m"):
-    # Clean symbols
     symbols = [str(t).replace(".NS", "").strip() for t in tickers if str(t).strip()]
-    symbols = [s for s in symbols if s]  # remove empty
+    symbols = [s for s in symbols if s and s not in AVOID_LIST]
 
     data_dict = batch_download(symbols, period="5d", interval=interval, batch_size=20)
 
@@ -120,7 +125,7 @@ def scan_stocks(tickers, strategy="Momentum + VWAP", min_change=1.0,
         if not sessions:
             continue
         _, day = sessions[-1]
-        signal = intraday_signal(day, min_change, stop_pct)
+        signal = intraday_signal(day, min_change, stop_pct, strategy=strategy, symbol=symbol)
         if signal:
             signal["Symbol"] = symbol
             candidates.append(signal)
@@ -131,9 +136,9 @@ def scan_stocks(tickers, strategy="Momentum + VWAP", min_change=1.0,
 
 def scan_swing_stocks(tickers, strategy="Swing EMA Stack + Momentum", min_change=2.0, **kwargs):
     symbols = [str(t).replace(".NS", "").strip() for t in tickers if str(t).strip()]
-    symbols = [s for s in symbols if s]
+    symbols = [s for s in symbols if s and s not in AVOID_LIST]
 
-    data_dict = batch_download(symbols[:200], period="6mo", interval="1d", batch_size=25)  # limit daily for speed
+    data_dict = batch_download(symbols[:250], period="6mo", interval="1d", batch_size=25)
 
     candidates = []
     for symbol, hist in data_dict.items():
