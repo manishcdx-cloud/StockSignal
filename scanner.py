@@ -25,6 +25,24 @@ AVOID_LIST = {
     "SPICEJET", "AMARAJABAT",
 }
 
+def safe_download(ticker, period="5d", interval="5m", retries=2):
+    """Compatibility function used by backtester.py"""
+    for attempt in range(retries):
+        try:
+            data = yf.Ticker(ticker).history(period=period, interval=interval, auto_adjust=True)
+            if data is not None and not data.empty:
+                cols = ["Open", "High", "Low", "Close", "Volume"]
+                if set(cols).issubset(data.columns) and np.isfinite(data[cols].to_numpy()).all():
+                    if data.index.tz is None:
+                        data = data.tz_localize(IST)
+                    else:
+                        data = data.tz_convert(IST)
+                    return data.sort_index()
+        except Exception:
+            if attempt + 1 < retries:
+                time.sleep(0.3)
+    return None
+
 def batch_download(symbols, period="5d", interval="5m", batch_size=20):
     """Download in small batches to reduce rate-limit issues."""
     if not symbols:
