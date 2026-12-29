@@ -136,7 +136,15 @@ def backtest_strategy(tickers, days=30, min_change=1.5, stop_pct=0.7, target_r=1
             prior = [g for _, g in sessions[max(0, i-5):i]]
             day = day[day.index.time <= square_off]
             for idx in range(12, len(day)-1):
-                sig = intraday_signal(strategy, day.iloc[:idx+1], prior, min_change, stop_pct, target_r, interval, symbol)
+                # Fixed call — matches scanner.py signature
+                sig = intraday_signal(
+                    day.iloc[:idx+1],
+                    min_change=min_change,
+                    stop_pct=stop_pct,
+                    target_r=target_r,
+                    strategy=strategy,
+                    symbol=symbol
+                )
                 if sig:
                     bars = day.iloc[idx+1:]
                     candidates.append({
