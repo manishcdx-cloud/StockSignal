@@ -48,7 +48,7 @@ st.set_page_config(
 )
 
 st.title("StockSignal")
-st.caption("Intraday & Swing Scanner | NSE")
+st.caption("Intraday & Swing Scanner | Full Nifty 500")
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -113,13 +113,12 @@ st.session_state.starting_capital = float(capital)
 st.caption(f"Universe: {len(nifty500_tickers)} stocks | Strategy: {strategy} | Timeframe: {timeframe}")
 
 st.info(
-    "**Relaxed Mode** (Cloud-friendly):\n"
-    "- Scanning top 80 liquid stocks\n"
-    "- Rel Volume ≥ 1.0x\n"
-    "- EMA9 / EMA21 alignment\n"
-    "- VWAP side check\n"
-    "- Minimum change filter only\n"
-    "- No time window / RSI / ADX / body restrictions"
+    "**Full Universe Mode** (Batched download)\n"
+    "- Scans the complete list you provide\n"
+    "- Downloads data in small batches to reduce rate limits\n"
+    "- Progress bar shows download status\n"
+    "- VWAP + EMA9/EMA21 filter\n"
+    "- Minimum change filter"
 )
 
 run_scan = st.button("Run Scan + Backtest", type="primary")
@@ -128,7 +127,7 @@ run_scan = st.button("Run Scan + Backtest", type="primary")
 # Run Scan
 # ---------------------------------------------------------------------------
 if run_scan:
-    with st.spinner("Scanning for signals..."):
+    with st.spinner("Scanning full universe..."):
         if scan_mode == "Intraday":
             scanned_df = scan_stocks(
                 nifty500_tickers,
@@ -141,7 +140,7 @@ if run_scan:
             scanned_df = scan_swing_stocks(nifty500_tickers, strategy=strategy, min_change=min_change)
 
     if scanned_df.empty:
-        st.warning("No signals found. Try lowering Minimum Change or run during market hours.")
+        st.warning("No signals found. Try lowering Minimum Change or check if data could be fetched.")
     else:
         st.subheader("Top Signals")
         display_cols = [c for c in ["Symbol", "Direction", "Entry", "Stop Loss", "Target", 
