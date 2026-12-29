@@ -48,7 +48,7 @@ st.set_page_config(
 )
 
 st.title("StockSignal")
-st.caption("High Win Rate Intraday Scanner | NSE 500")
+st.caption("Balanced Intraday & Swing Scanner | NSE 500")
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -74,7 +74,7 @@ def get_last_price(symbol):
 # ---------------------------------------------------------------------------
 # Main UI
 # ---------------------------------------------------------------------------
-st.subheader("High Win Rate Scanner")
+st.subheader("Stock Scanner")
 
 scan_mode = st.radio(
     "Scan Mode",
@@ -113,14 +113,14 @@ st.session_state.starting_capital = float(capital)
 st.caption(f"Universe: {len(nifty500_tickers)} stocks | Strategy: {strategy} | Timeframe: {timeframe}")
 
 st.info(
-    "**High Win Rate Mode** — Strict filters active:\n"
-    "- Higher timeframe confirmation required\n"
-    "- Relative strength vs Nifty\n"
-    "- Relative Volume ≥ 1.8x\n"
-    "- Strong candle body (≥ 55%)\n"
-    "- Best trading hours only\n"
-    "- Only top 5 signals shown\n"
-    "- Default target: 1.3R + Breakeven after 0.8R"
+    "**Balanced Mode** — Filters relaxed for more signals:\n"
+    "- Relative Volume ≥ 1.2x\n"
+    "- RSI > 50 (buy) / < 50 (sell)\n"
+    "- ADX ≥ 15\n"
+    "- Candle body ≥ 40%\n"
+    "- Trading window 09:30 – 15:00\n"
+    "- Higher TF alignment soft-fail\n"
+    "- Showing top 8 signals"
 )
 
 run_scan = st.button("Run Scan + Backtest", type="primary")
@@ -129,7 +129,7 @@ run_scan = st.button("Run Scan + Backtest", type="primary")
 # Run Scan
 # ---------------------------------------------------------------------------
 if run_scan:
-    with st.spinner("Scanning for high-quality signals..."):
+    with st.spinner("Scanning for signals..."):
         if scan_mode == "Intraday":
             scanned_df = scan_stocks(
                 nifty500_tickers,
@@ -142,9 +142,9 @@ if run_scan:
             scanned_df = scan_swing_stocks(nifty500_tickers, strategy=strategy, min_change=min_change)
 
     if scanned_df.empty:
-        st.warning("No high-quality signals found. Filters are very strict.")
+        st.warning("No signals found with current filters. Try lowering Minimum Change or run during market hours.")
     else:
-        st.subheader("Top Signals (Max 5)")
+        st.subheader("Top Signals")
         display_cols = [c for c in ["Symbol", "Direction", "Entry", "Stop Loss", "Target", 
                                     "Score", "Rel Volume", "RSI", "ADX", "Change %", "Signal"] 
                         if c in scanned_df.columns]
