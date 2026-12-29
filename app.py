@@ -21,7 +21,7 @@ except ImportError:
     nifty500_tickers = []
 
 IST = pytz.timezone("Asia/Kolkata")
-MAX_BACKTEST_CANDIDATES = 15
+MAX_BACKTEST_CANDIDATES = 12
 
 # ---------------------------------------------------------------------------
 # Session state
@@ -42,13 +42,13 @@ if not st.session_state.paper_positions and not st.session_state.closed_trades:
     st.session_state.daily_pnl = daily_pnl
 
 st.set_page_config(
-    page_title="StockSignal — High Win Rate Scanner",
+    page_title="StockSignal — Scanner",
     page_icon="📈",
     layout="wide",
 )
 
 st.title("StockSignal")
-st.caption("Balanced Intraday & Swing Scanner | NSE 500")
+st.caption("Intraday & Swing Scanner | NSE")
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -92,7 +92,7 @@ strategy = st.selectbox("Select Strategy", options=available_strategies, index=0
 
 if scan_mode == "Intraday":
     timeframe = st.selectbox("Candle Timeframe", ["5m", "15m"], index=0)
-    min_change = st.number_input("Minimum Change (%)", 0.8, 4.0, 1.5, 0.1)
+    min_change = st.number_input("Minimum Change (%)", 0.5, 4.0, 1.0, 0.1)
     risk_per_trade = st.number_input("Risk per Trade (%)", 0.2, 1.5, 0.5, 0.1)
     max_open_positions = st.number_input("Max Open Positions", 1, 5, 3, 1)
     target_r = st.number_input("Target (R multiple)", 1.0, 2.0, 1.3, 0.1)
@@ -113,14 +113,13 @@ st.session_state.starting_capital = float(capital)
 st.caption(f"Universe: {len(nifty500_tickers)} stocks | Strategy: {strategy} | Timeframe: {timeframe}")
 
 st.info(
-    "**Balanced Mode** — Filters relaxed for more signals:\n"
-    "- Relative Volume ≥ 1.2x\n"
-    "- RSI > 50 (buy) / < 50 (sell)\n"
-    "- ADX ≥ 15\n"
-    "- Candle body ≥ 40%\n"
-    "- Trading window 09:30 – 15:00\n"
-    "- Higher TF alignment soft-fail\n"
-    "- Showing top 8 signals"
+    "**Relaxed Mode** (Cloud-friendly):\n"
+    "- Scanning top 80 liquid stocks\n"
+    "- Rel Volume ≥ 1.0x\n"
+    "- EMA9 / EMA21 alignment\n"
+    "- VWAP side check\n"
+    "- Minimum change filter only\n"
+    "- No time window / RSI / ADX / body restrictions"
 )
 
 run_scan = st.button("Run Scan + Backtest", type="primary")
@@ -142,7 +141,7 @@ if run_scan:
             scanned_df = scan_swing_stocks(nifty500_tickers, strategy=strategy, min_change=min_change)
 
     if scanned_df.empty:
-        st.warning("No signals found with current filters. Try lowering Minimum Change or run during market hours.")
+        st.warning("No signals found. Try lowering Minimum Change or run during market hours.")
     else:
         st.subheader("Top Signals")
         display_cols = [c for c in ["Symbol", "Direction", "Entry", "Stop Loss", "Target", 
